@@ -6,6 +6,7 @@ local selected_bases = {}
 local pending_reviews = {}
 local explorer_bars = {}
 local merge_key_states = {}
+local refresh_contexts = {}
 local click_name = "UserCodeDiffBaseClick"
 
 local function lifecycle()
@@ -369,18 +370,30 @@ function M.bind_merge_keys(tabpage)
   lib.end_keymap_scope(tabpage, "user-merge")
 end
 
-function M.refresh(tabpage, redraw_tree)
+function M.refresh(tabpage, redraw_tree, cursor_only)
   tabpage = tabpage or vim.api.nvim_get_current_tabpage()
   if not vim.api.nvim_tabpage_is_valid(tabpage) then return end
   local lib, session = lifecycle(), session_for(tabpage)
   if not lib or not session then return end
+  local panel = lib.get_panel_view(tabpage)
+  local data = session.panel and session.panel.data
+  local previous = refresh_contexts[tabpage]
+  local bar = panel and explorer_bars[panel.winid]
+  if cursor_only and previous and previous.session == session and previous.panel == panel and previous.data == data
+      and previous.original == session.original_bufnr and previous.modified == session.modified_bufnr
+      and previous.result == session.result_bufnr and previous.merge == session.merge
+      and previous.blocks == session.conflict_blocks
+      and (not bar or vim.api.nvim_win_is_valid(panel.winid) and vim.wo[panel.winid].winbar == bar.owned) then
+    return
+  end
+  refresh_contexts[tabpage] = { session = session, panel = panel, data = data, original = session.original_bufnr,
+    modified = session.modified_bufnr, result = session.result_bufnr, merge = session.merge, blocks = session.conflict_blocks }
   lib.begin_keymap_scope(tabpage, "user-close")
   local close_buffers = {}
   for _, key in ipairs({ "original_bufnr", "modified_bufnr", "result_bufnr" }) do
     local buf = session[key]
     if buf and vim.api.nvim_buf_is_valid(buf) then close_buffers[buf] = true end
   end
-  local panel = lib.get_panel_view(tabpage)
   if panel and panel.bufnr and vim.api.nvim_buf_is_valid(panel.bufnr) then close_buffers[panel.bufnr] = true end
   for buf in pairs(close_buffers) do
     for key, action in pairs({ mR = "reset", mB = "abort_merge" }) do
@@ -399,7 +412,6 @@ function M.refresh(tabpage, redraw_tree)
   for win in pairs(explorer_bars) do
     if not vim.api.nvim_win_is_valid(win) then explorer_bars[win] = nil end
   end
-  local data = session.panel.data
   local info = review_tabs[tabpage]
   local label
   if data.base_revision then
@@ -411,16 +423,16 @@ function M.refresh(tabpage, redraw_tree)
   local state = explorer_bars[explorer.winid] or { previous = vim.wo[explorer.winid].winbar }
   state.owned, state.tabpage = bar, tabpage
   explorer_bars[explorer.winid] = state
-  vim.wo[explorer.winid].winbar = bar
+  if vim.wo[explorer.winid].winbar ~= bar then vim.wo[explorer.winid].winbar = bar end
   if redraw_tree and explorer.tree then
     vim.api.nvim_win_call(explorer.winid, function() explorer.tree:render() end)
   end
 end
 
-local function schedule_refresh(tabpage, redraw_tree, attempt)
+local function schedule_refresh(tabpage, redraw_tree, attempt, cursor_only)
   vim.schedule(function()
     if not vim.api.nvim_tabpage_is_valid(tabpage) then return end
-    M.refresh(tabpage, redraw_tree)
+    M.refresh(tabpage, redraw_tree, cursor_only)
     local session = session_for(tabpage)
     if session and session.merge and not session.conflict_blocks and (attempt or 0) < 20 then
       vim.defer_fn(function() schedule_refresh(tabpage, false, (attempt or 0) + 1) end, 50)
@@ -533,6 +545,7 @@ function M.setup()
       local tabpage = event.data and event.data.tabpage
       if tabpage then
         review_tabs[tabpage], merge_key_states[tabpage] = nil, nil
+        refresh_contexts[tabpage] = nil
         if pending_reviews[1] and pending_reviews[1].old_tab == tabpage then pending_reviews[1] = nil end
         for win, state in pairs(explorer_bars) do
           if state.tabpage == tabpage then restore_bar(win) end
@@ -552,7 +565,7 @@ function M.setup()
     group = group,
     callback = function(event)
       local tabpage = vim.api.nvim_get_current_tabpage()
-      if session_for(tabpage) then schedule_refresh(tabpage, event.event == "TabEnter") end
+      if session_for(tabpage) then schedule_refresh(tabpage, event.event == "TabEnter", nil, event.event == "CursorMoved") end
     end,
   })
   vim.api.nvim_create_user_command("CodeDiffBase", M.pick_base,

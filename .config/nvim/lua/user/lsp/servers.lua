@@ -16,7 +16,6 @@ vim.lsp.config("pyright", {
   on_attach = handlers.on_attach,
   capabilities = handlers.capabilities,
 })
-vim.lsp.enable("pyright")
 
 -- ── TypeScript / React ───────────────────────────────────────────────
 vim.lsp.config("ts_ls", {
@@ -35,7 +34,6 @@ vim.lsp.config("ts_ls", {
   end,
   capabilities = handlers.capabilities,
 })
-vim.lsp.enable("ts_ls")
 
 -- ── Vue 3（vue_ls / Vue Language Tools 2.x）─────────────────────────
 vim.lsp.config("vue_ls", {
@@ -60,7 +58,6 @@ vim.lsp.config("vue_ls", {
   end,
   capabilities = handlers.capabilities,
 })
-vim.lsp.enable("vue_ls")
 
 -- ── ESLint ───────────────────────────────────────────────────────────
 vim.lsp.config("eslint", {
@@ -83,7 +80,6 @@ vim.lsp.config("eslint", {
   end,
   capabilities = handlers.capabilities,
 })
-vim.lsp.enable("eslint")
 
 -- ── CSS / SCSS / Less ────────────────────────────────────────────────
 vim.lsp.config("cssls", {
@@ -101,7 +97,6 @@ vim.lsp.config("cssls", {
   end,
   capabilities = handlers.capabilities,
 })
-vim.lsp.enable("cssls")
 
 -- ── HTML ─────────────────────────────────────────────────────────────
 vim.lsp.config("html", {
@@ -115,7 +110,6 @@ vim.lsp.config("html", {
   end,
   capabilities = handlers.capabilities,
 })
-vim.lsp.enable("html")
 
 -- ── Emmet ────────────────────────────────────────────────────────────
 vim.lsp.config("emmet_ls", {
@@ -127,4 +121,5 @@ vim.lsp.config("emmet_ls", {
   on_attach = handlers.on_attach,
   capabilities = handlers.capabilities,
 })
-vim.lsp.enable("emmet_ls")
+-- Enable together so a config reload rechecks the open buffers only once.
+vim.lsp.enable({ "pyright", "ts_ls", "vue_ls", "eslint", "cssls", "html", "emmet_ls" })

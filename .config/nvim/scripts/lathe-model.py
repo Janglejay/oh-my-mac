@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,15 +37,26 @@ def atomic_json(path, value):
     tmp.replace(path)
 
 
-def copy_atomic(source, target):
+def copy_atomic(source, target, source_id=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + '.copy-tmp')
     shutil.copy2(source, tmp)
+    if source_id is not None and source_id != regular_identity(input_stamp(source)):
+        tmp.unlink()
+        raise RuntimeError('Source changed during analysis sync, retry: ' + str(source))
     tmp.replace(target)
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    return hash_file(path) if path.is_file() else None
+
+
+def hash_file(path):
+    result = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(256 * 1024), b''):
+            result.update(chunk)
+    return result.hexdigest()
 
 
 def run(command, cwd=None, env=None, timeout=30):
@@ -174,44 +186,97 @@ def source_files():
                 yield Path(directory) / name
 
 
-def signature(path):
-    if path.is_symlink():
+def input_stamp(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def regular_identity(info):
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return None
+    return f'{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}'
+
+
+def signature(path, info):
+    if info is None:
+        return None
+    if stat.S_ISREG(info.st_mode):
+        return hash_file(path)
+    if stat.S_ISLNK(info.st_mode):
         return 'link:' + os.readlink(path)
-    return digest(path)
 
 
 def sync_source():
     record = TRIAL / 'managed-inputs.json'
     old = json.loads(record.read_text()) if record.exists() else {}
+    # Keep the digest ledger readable by older versions and use a disposable
+    # cache for the identities. The digest must match even after a POM override.
+    cache = TRIAL / 'managed-input-identities.json'
+    try:
+        identities = json.loads(cache.read_text())
+    except (FileNotFoundError, ValueError):
+        identities = {}
+    if not isinstance(identities, dict):
+        identities = {}
     wanted = {}
     for src in source_files():
-        name = str(src.relative_to(CHECKOUT)); dst = BUILD_REPO / name
-        if src.is_symlink():
+        name = str(src.relative_to(CHECKOUT))
+        wanted[name] = (src, input_stamp(src))
+    updated = {}
+    next_identities = {}
+    changes = []
+    removed_java = False
+    for name in old.keys() | wanted.keys():
+        src, info = wanted.get(name, (None, None))
+        dst = BUILD_REPO / name
+        dst_info = input_stamp(dst)
+        source_id, target_id = regular_identity(info), regular_identity(dst_info)
+        previous = old.get(name)
+        # Compare both identities, including ctime, before trusting a previous
+        # hash. Replacements, edits with a restored mtime and links revalidate.
+        identity = [previous, source_id, target_id]
+        if previous and source_id and target_id and identities.get(name) == identity:
+            updated[name] = previous
+            next_identities[name] = identity
+            continue
+        if info is not None and stat.S_ISLNK(info.st_mode):
             resolved = src.resolve()
             if not resolved.is_relative_to(CHECKOUT):
                 raise RuntimeError('External source symlink cannot be mirrored safely: ' + name)
             target = os.path.relpath(BUILD_REPO / resolved.relative_to(CHECKOUT), dst.parent)
-            wanted[name] = ('link:' + target, src)
+            expected = 'link:' + target
         else:
-            wanted[name] = (digest(src), src)
-    changes = []
-    removed_java = False
-    for name in set(old) | set(wanted):
-        dst = BUILD_REPO / name; expected = wanted.get(name, (None, None))[0]; actual = signature(dst)
-        if name in old and actual not in (old[name], expected):
+            expected = signature(src, info)
+        actual = signature(dst, dst_info)
+        if name in old and actual not in (previous, expected):
             raise RuntimeError('Analysis input was edited independently; refusing overwrite: ' + name)
         if actual != expected:
-            changes.append((name, expected))
+            changes.append((name, expected, source_id))
             removed_java |= expected is None and name.endswith(('.java', '.groovy'))
-    for name, expected in changes:
+        elif name in wanted:
+            updated[name] = expected
+            if source_id and target_id:
+                next_identities[name] = [expected, source_id, target_id]
+    for name, expected, source_id in changes:
         dst = BUILD_REPO / name
         if expected is None:
             dst.unlink(missing_ok=True)
+            if name in wanted:
+                updated[name] = None
         elif expected.startswith('link:'):
             dst.parent.mkdir(parents=True, exist_ok=True); dst.unlink(missing_ok=True); dst.symlink_to(expected[5:])
+            updated[name] = expected
         else:
-            copy_atomic(wanted[name][1], dst)
-    atomic_json(record, {name: item[0] for name, item in wanted.items()})
+            src = wanted[name][0]
+            copy_atomic(src, dst, source_id)
+            updated[name] = expected
+            next_identities[name] = [expected, source_id, regular_identity(input_stamp(dst))]
+    if updated != old or not record.exists():
+        atomic_json(record, updated)
+    if next_identities != identities:
+        atomic_json(cache, next_identities)
     return removed_java
 
 
@@ -519,7 +584,8 @@ def build_compatibility(compatibility, build_jdk, overrides, log):
         temporary.write_bytes(content)
         temporary.replace(path)
         records[str(path.relative_to(BUILD_REPO))] = hashlib.sha256(content).hexdigest()
-    atomic_json(TRIAL / 'managed-inputs.json', records)
+    if changes:
+        atomic_json(TRIAL / 'managed-inputs.json', records)
     if applied:
         with log.open('a') as stream:
             for item in applied:

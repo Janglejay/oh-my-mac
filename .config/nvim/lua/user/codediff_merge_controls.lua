@@ -428,9 +428,15 @@ function M.refresh(force)
   if not index_of(session, selection.block) then selection.block = nil end
   local index = index_of(session, selection.block)
   local label = index and string.format(" #%d/%d", index, #session.conflict_blocks) or ""
-  local remaining = M.remaining(session)
+  local changedticks = ticks(session)
+  if force or not vim.deep_equal(selection.count_ticks, changedticks) then
+    selection.count_ticks, selection.remaining = changedticks, M.remaining(session)
+  end
+  local remaining = selection.remaining
   local current = index and visuals.blocks[index]
   local pane_sides = { [session.original_win] = "original", [session.modified_win] = "modified", [session.result_win] = "result" }
+  local layout = { vim.api.nvim_win_get_position(session.original_win)[2], vim.api.nvim_win_get_position(session.modified_win)[2] }
+  local progress = remaining > 0 and (" | " .. remaining .. " unresolved") or " | Ready"
   local repaint = false
   for win, side in pairs(pane_sides) do
     local state = windows[win]
@@ -440,33 +446,29 @@ function M.refresh(force)
       state = { previous_bar = previous, previous_column = vim.wo[win].statuscolumn, win = win }; windows[win] = state
     end
     state.tab, state.session, state.input, state.buf = tab, session, side ~= "result", vim.api.nvim_win_get_buf(win)
-    if state.input then
-      if vim.wo[win].statuscolumn ~= "" and vim.wo[win].statuscolumn ~= native_expression then
-        state.forced_column = state.forced_column or vim.wo[win].statuscolumn
+    local column = vim.wo[win].statuscolumn
+    if column ~= native_expression then
+      if column ~= "" then
+        state.forced_column = state.forced_column or column
         vim.wo[win].statuscolumn = ""
       end
-      if vim.wo[win].statuscolumn ~= native_expression then state.column_owned = true end
-      native.attach(win)
-      if force or state.blocks ~= session.conflict_blocks or not vim.deep_equal(state.ticks, ticks(session))
+      state.column_owned = true
+    end
+    native.attach(win)
+    local changed = force or state.blocks ~= session.conflict_blocks or not vim.deep_equal(state.ticks, changedticks)
+      or not vim.deep_equal(state.layout, layout)
+    if state.input then
+      if changed
         or state.original ~= session.original_bufnr or state.modified ~= session.modified_bufnr or state.result ~= session.result_bufnr
-        or not vim.deep_equal(state.layout, { vim.api.nvim_win_get_position(session.original_win)[2],
-          vim.api.nvim_win_get_position(session.modified_win)[2] }) then
+      then
         rebuild(state, session, side, visuals)
         repaint = true
       end
-      local first = vim.api.nvim_win_get_position(session.original_win)[2] < vim.api.nvim_win_get_position(session.modified_win)[2]
-      local is_left = (side == "original") == first
+      local is_left = (side == "original") == (layout[1] < layout[2])
       state.owned_bar = (is_left and " Left: " or " Right: ") .. (state.role == "ours" and "Yours" or "Theirs") .. label
+      if vim.api.nvim_win_get_width(win) >= 32 then state.owned_bar = state.owned_bar .. progress end
     else
-      if vim.wo[win].statuscolumn ~= "" and vim.wo[win].statuscolumn ~= native_expression then
-        state.forced_column = state.forced_column or vim.wo[win].statuscolumn
-        vim.wo[win].statuscolumn = ""
-      end
-      if vim.wo[win].statuscolumn ~= native_expression then state.column_owned = true end
-      native.attach(win)
-      if force or state.blocks ~= session.conflict_blocks or not vim.deep_equal(state.ticks, ticks(session))
-          or not vim.deep_equal(state.layout, { vim.api.nvim_win_get_position(session.original_win)[2],
-            vim.api.nvim_win_get_position(session.modified_win)[2] }) then
+      if changed then
         rebuild_result(state, session, visuals)
         repaint = true
       end
@@ -476,15 +478,7 @@ function M.refresh(force)
         or (width >= 40 and (" Result | " .. status) or (" " .. status))
       state.owned_bar = "%<" .. title .. "%=%@v:lua." .. apply_click_name .. "@ Apply Changes %T"
     end
-    vim.wo[win].winbar = state.owned_bar
-  end
-  local progress = remaining > 0 and (" | " .. remaining .. " unresolved") or " | Ready"
-  for _, input_win in ipairs({ session.original_win, session.modified_win }) do
-    local input_state = windows[input_win]
-    if input_state and vim.api.nvim_win_get_width(input_win) >= 32 then
-      input_state.owned_bar = input_state.owned_bar .. progress
-      vim.wo[input_win].winbar = input_state.owned_bar
-    end
+    if vim.wo[win].winbar ~= state.owned_bar then vim.wo[win].winbar = state.owned_bar end
   end
   for win, state in pairs(windows) do
     if not valid(win) or (state.tab == tab and not pane_sides[win]) then restore(win) end
