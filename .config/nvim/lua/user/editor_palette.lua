@@ -1,0 +1,20 @@
+-- Shared surfaces for Catppuccin, Bufferline and Lualine.
+return {
+  editor = "#1b1e23",
+  panel = "#181b20",
+  bar = "#22262d",
+  divider = "#30353f",
+  guide = "#333943",
+  line = "#232830",
+  active = "#2b405d",
+  selected = "#304c72",
+  text = "#c8d0de",
+  bright = "#edf2fa",
+  muted = "#a0aabb",
+  quiet = "#737e8f",
+  blue = "#85b8ff",
+  green = "#94d5aa",
+  amber = "#e8be76",
+  red = "#f28c99",
+  violet = "#c5a4f5",
+}

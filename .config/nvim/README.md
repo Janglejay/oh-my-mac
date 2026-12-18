@@ -100,6 +100,7 @@ Lathe 使用已安装的公开客户端、Maven 扩展和独立依赖缓存，�
 │           └── conform.lua      # 格式化器配置
 ├── scripts/
 │   ├── lathe-model.py           # 自动识别 Maven、独立构建和发布模型
+│   ├── lathe_cache.py           # 缓存共享、占用检查与过期回收
 └── docs/
     └── java-dev-guide.md        # Java 开发详细指南
 ```
@@ -108,12 +109,12 @@ Lathe 使用已安装的公开客户端、Maven 扩展和独立依赖缓存，�
 
 ## Snacks 整合与迁移
 
-当前注册30个插件。Snacks **v2.31.0**（`e6fd58c82f2f3fcddd3fe81703d47d6d48fc7b9f`）取代 fzf-lua、nvim-tree、toggleterm 和 vim-bbye；保留 Aerial、Saga、Flash、Bufferline、Lualine、Which-key。详见 [整合说明](docs/navigation-ui-minimum.md)。仅启用 picker、explorer、terminal，buffer删除按需调用；未启用dashboard、GitHub集成、滚动动画等功能。
+当前注册30个插件。Snacks **v2.31.0**（`e6fd58c82f2f3fcddd3fe81703d47d6d48fc7b9f`）取代 fzf-lua、nvim-tree、toggleterm 和 vim-bbye；保留 Aerial、Saga、Flash、Bufferline、Lualine、Which-key。详见 [整合说明](docs/navigation-ui-minimum.md)。启用 picker、explorer、terminal 和静态缩进线，buffer删除按需调用；未启用dashboard、GitHub集成、滚动动画等功能。
 
 公开发行包解压到 `~/.local/share/nvim/lazy/snacks.nvim`，由本地dir加载，无Git remote；该版本由本节固定，不由lazy-lock锁定。新机器应先从[固定commit发行包](https://codeload.github.com/folke/snacks.nvim/tar.gz/e6fd58c82f2f3fcddd3fe81703d47d6d48fc7b9f)安装到此目录。
 
 - `,f` 项目符号、`,F` 全文、`,e` 项目最近文件、`,b` buffer、`gr/gi` 引用与实现均有源码预览。Java `,f` 用 Tree-sitter 搜索已保存的类型和方法声明，支持 private 方法、泛型和重载。
-- 终端 `vim` 无参数时恢复最近项目。`vim <项目目录或文件>` 为每个项目打开一个独立的 Neovide 窗口，并复用同一项目已有的窗口。`gw` 只在当前已打开的项目窗口之间切换。`,p` / `,P` 打开目录树并定位当前文件。项目树 Git 颜色显示工作区状态，分支对比使用 `,gd` 的 CodeDiff 树。
+- 终端 `vim` 无参数时恢复最近项目。`vim <项目目录或文件>` 在同一 Neovide 窗口中按项目复用原生标签。`gw` 在当前应用内切换项目，按回车返回上一个项目。终端 `nvim` 使用当前进程的标签页，不会唤起其他应用。`,p` / `,P` 打开目录树并定位当前文件。在 Project 树中按 `/` 调出单行搜索框。自动创建的空白编辑区不占文件标签，主动新建或编辑后会显示标签。项目树 Git 颜色显示工作区状态，分支对比使用 `,gd` 的 CodeDiff 树。
 - `st` / Ctrl+反斜杠显隐底部终端，保留会话、尺寸和Esc/jk；`,c/,C`关闭buffer保留窗口布局。关闭未保存buffer会询问，不强制丢弃。
 - Which-key主菜单聚焦搜索、文件、Git、Java、HTTP与Problems；重复的`,S*`和次要LSP别名仍可使用，不在主菜单展示；Merge专用m菜单只在合并上下文出现。
 
@@ -224,6 +225,8 @@ Spring 符号补充使用 [Spring Boot Tools](https://marketplace.visualstudio.c
 | 快捷键 | 功能 |
 |--------|------|
 | `,gd` | 打开审查；存在未合并文件时进入冲突列表 |
+| `,gl` | 查看当前 Git 状态。本地领先上游时，同时显示未推送提交到工作区的净变化 |
+| `,ga` / `,gL` | Git blame 当前行/文件 |
 | `,gB` | Compare with Branch |
 | `mR` | 确认后回滚选中文件 |
 | `mB` | 确认后取消正在进行的 Git 合并 |
@@ -262,7 +265,7 @@ Spring 符号补充使用 [Spring Boot Tools](https://marketplace.visualstudio.c
 | `sq` | 关闭窗口 |
 | `<Leader>w` | 最大化当前拆分/恢复原布局 |
 | `<Leader><Arrow>` | 调整窗口大小 |
-| `gw` | 切换到当前已经打开的项目窗口 |
+| `gw` | 在当前应用内切换项目，优先选择上一个项目 |
 | `<Leader>p` | 打开项目目录树并定位当前文件 |
 | `z`（Explorer） | 递归展开光标所在目录的可见子目录，已全部展开时收起这棵子树。在文件上操作其父目录，项目根目录由 `Z` 控制 |
 | `Z`（Explorer） | 已有展开的目录时全部收起，否则递归展开可见目录 |
@@ -296,7 +299,7 @@ Explorer 会把展开后只有一个可见子目录的连续层级合并成点�
 ```
 【导航】
   gd   智能跳转定义/引用
-  gr   查找所有引用
+  gr   查找所有引用，,gr 立即触发同一操作，跳过 gr 前缀等待
   gi   跳到实现
   gR   调用链分析
   J/K  下一个/上一个方法
@@ -323,7 +326,7 @@ Explorer 会把展开后只有一个可见子目录的连续层级合并成点�
 【窗口】
   gh/j/k/l  窗口导航
   <Leader>w  最大化当前拆分/恢复布局
-  gw   切换到已打开的项目窗口
+  gw   在当前应用内切换项目
   <Leader>p  项目文件树
 ```
 
@@ -377,7 +380,7 @@ Neovide 的启动、Command 快捷键、字体和窗口设置见 [Neovide 使用
 
 | 时机 | 行为 |
 |------|------|
-| 首次打开目录或 Java 文件 | 从最近的 POM 向上确认真实聚合关系，识别多模块工程并后台准备模型 |
+| 首次打开目录或 Java 文件 | 从最近的 POM 向上确认聚合关系并后台准备模型。仅进入配置的临时工作树目录不预热，打开 Java 文件或手动刷新仍会准备 |
 | 再次打开同一工程 | 复用已有模型和缓存，不因重新打开而重跑 Maven |
 | 外部工具修改源码 | LSP 的源码根指向原工程；可见且未编辑的缓冲区自动重载，未保存编辑保持不动 |
 | 编辑器内修改 Java | 通过 LSP 发送未保存内容，不要求先保存到构建副本 |
@@ -407,7 +410,15 @@ Neovide 的启动、Command 快捷键、字体和窗口设置见 [Neovide 使用
 | 非 Git 工程的构建副本 | 对应状态目录下的 `build/` |
 | 独立 Maven 制品缓存 | `resources` 下的 `vim-trial/m2/`，多个工程复用；原 `~/.m2` 只读取 |
 
-后台准备退出时只收尾本次任务的子进程；已完成的模型和缓存保留供下次复用。
+#### 缓存复用和回收
+
+同一路径重开时复用模型。不同工作树各自保留可写模型、启动器和构建结果。APFS 上新增的 Maven JAR 优先写时复制，不支持时沿用普通复制。新建或完整刷新模型后，编辑器退出时会在后台比对同路径的 JDK 源码、依赖源码和类型索引。内容及权限一致才共享数据块，任一侧写入均独立。首次准备仍会生成本工程的缓存。查看实际节省量用 `df -h ~`，叠加目录大小会重复计算共享块。
+
+使用过模型的编辑器退出后触发一次低优先级维护。无待合并项时，24 小时内不重复运行。没有定时任务或常驻进程。默认状态目录下的 `maintenance.json` 记录最近一次回收、合并、跳过和异常情况。检查占用失败时不回收。
+
+- 仅回收已核验身份的工程下 `cache/jdks`、`cache/deps`、`cache/type-index`。保留日志、模型、构建副本、依赖覆盖和 Maven 仓。使用中的工程和构建锁占用的工程跳过。
+- 30 天未使用可回收。临时工作树已移除时保留至少 7 天。上述三类缓存按目录分配量合计超过 64 GiB 时，按最久未使用优先回收，仍保护最近 7 天的工程。共享块可能被重复计入这个软上限。
+- 回收前写入 `.cache-evicted`。再次打开时重新捕获，发布成功后恢复复用。需要手动重建可用 `,lR`，失败查看 `:LatheLog`。运行 `python3 -B scripts/test_lathe_cache.py` 验证占用保护、回收和写时复制。
 
 ### 本机依赖覆盖
 
@@ -432,14 +443,29 @@ Lathe 只替换独立构建副本里版本恰好匹配 `from` 的直接依赖。
 | 入口 | Lathe |
 |---|---|
 | 状态栏 | 绿色表示就绪、黄色表示部分索引或编译告警、红色表示失败、蓝色表示正在处理、灰色表示尚无模型 |
-| `,lr` | 刷新当前 Maven 项目，可在项目的 POM 或 Java 文件中执行 |
+| `,ls` | 查看项目、模型、连接、重试和失败原因。文件结构移至 `,lo` |
+| `,lr` | 检查连接并刷新当前 Maven 项目，可在 POM、Java、依赖源码和项目 Diff 窗口执行 |
 | `,lR` | 在独立构建副本 clean 后重新准备，已有增量刷新时会排队执行 |
 | `:LatheLog` | 查看当前项目的准备日志 |
 | `:LatheSync` | 手动刷新 |
 
-若刷新因离线缓存缺失而失败，状态栏会显示依赖坐标并保留上次可用模型。将对应版本补入本机 Maven 缓存后，Lathe 可检测到 JAR 或 POM 变化并重试。
+在 Lathe 解压的 `lathe-ext-*` 依赖源码中，`,lr` 和 `,lR` 使用当前窗口的 Maven 项目。找不到项目时会提示。两者刷新 Java 语义模型，`,f` 的本地符号缓存和 `,F` 的文本搜索独立运行。
 
-在 Neovim 配置目录运行 `nvim --headless -i NONE -n '+luafile scripts/test-lathe-refresh.lua'` 验证刷新行为，运行 `python3 -B scripts/test_lathe_model.py` 验证 Maven 缺依赖诊断。
+健康的构建继续运行。手动刷新时若日志连续 180 秒没有进展，会停止本窗口启动的任务并等待退出后重试。后台无进展上限 630 秒，总时限 30 分钟。其他窗口持有的锁每 30 秒复查，不强行解锁。临时错误按 5、20、60 秒退避，明确缺包时等文件变化再试。服务异常退出后自动重连，连续失败四次后可用 `,lr` 重置。
+
+Git 工作树 HEAD 和已监测的 POM 变化会触发后台刷新。已有完整模型且仅已捕获模块的主 Java 源码变化时，刷新尝试按模块及其上下游编译。清单变化、参数缺失等情况回退完整构建。发布中途写入失败会在锁内还原索引文件。
+
+`gd` 对单一 Lathe 定义复用最多 3 秒。普通 Java `gr` 和 `,gr` 最多复用 30 秒的内存预览，随后向语言服务复查。每个工程最多 32 个磁盘槽，每个槽最多 128 项、64 KiB，只保存文件路径、位置和校验信息。超限照常查询。编辑、切换分支、模型更新会使缓存失效。
+
+Maven 构建保持离线。缺包时，Lathe 先检查本机 Maven 仓库。默认不向远程镜像请求制品或元数据。
+
+如需启用镜像补齐，在本机同时设置 `LATHE_MAVEN_MIRROR_ID` 和 `LATHE_MAVEN_MIRROR_URL`，匹配 Maven 用户设置文件中同一条已启用的镜像。URL 必须使用 HTTPS，例如 `https://repo.example.org/repository/releases`，不要包含账号、密码、查询参数或片段。启用后，缺失依赖的坐标会发送到指定镜像。只对固定正式版本下载和校验文件，每次刷新最多补齐两批。
+
+`SNAPSHOT` 缺失时检查源码树的 POM，已启用镜像时还会查询精确版本元数据，诊断显示在 `,ls`。不会自动安装远端快照。时间戳快照和版本范围沿用现有本机仓处理。需要登录、镜像无该包或校验失败时，在 `:LatheLog` 记录缺失坐标和原因，继续沿用上一份可用模型或现有部分索引流程。手动将准确版本补入共享仓后，Lathe 仍会检测变更并重试。
+
+在 Neovim 配置目录运行 `nvim --headless -i NONE -n '+luafile scripts/test-lathe-refresh.lua'` 验证刷新行为，运行 `python3 -B scripts/test_lathe_model.py` 和 `python3 -B scripts/test_lathe_maven_recovery.py` 验证诊断、补包和重试。`scripts/test-lathe-navigation-cache.lua` 验证缓存失效和引用复查。
+
+多模块构建测试需要可独立使用的离线 Lathe 和 Maven 资源副本。把 `LATHE_TEST_RESOURCES` 设为该副本的绝对路径，确认其中的扩展类路径和 Maven 仓库都指向测试环境，再运行 `LATHE_TEST_MAVEN=1 python3 -B scripts/test_lathe_model.py`。要在临时工程实测导航和重连，使用隔离的 Neovim 配置与资源运行 `nvim --headless -i NONE -n '+luafile scripts/test-lathe-smoke.lua'`。
 
 `gd` 打开外部依赖时优先使用同版本源码。将 [CFR 0.152](https://www.benf.org/other/cfr/) 的 JAR 放到 `stdpath("data")` 下的 `tools/cfr-0.152.jar`，缺少源码包时可查看本地反编译 Java。反编译不可用时仍可查看字节码。
 

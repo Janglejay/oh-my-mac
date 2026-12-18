@@ -1,7 +1,7 @@
 local which_key = require("which-key")
 local primary = { b=true, e=true, p=true, w=true, c=true, C=true, n=true, f=true, F=true, s=true,
   g=true, h=true, j=true, l=true, R=true, T=true }
-local secondary = { la=true, lf=true, lj=true, lk=true, ll=true, lq=true, ls=true, lS=true }
+local secondary = { la=true, lf=true, lj=true, lk=true, ll=true, lq=true, lo=true, lS=true }
 which_key.setup({
   delay = 250,
   plugins = {
@@ -33,7 +33,7 @@ which_key.add({
   { "<leader>l", group = "Language Services" },
   { "<leader>n", desc = "Clear Search Highlight" },
   { "<leader>w", desc = "Maximize / Restore Window" },
-  { "<leader>gl", desc = "Annotate Line" },
+  { "<leader>ga", desc = "Annotate Line" },
   { "<leader>gL", desc = "Annotate File" },
   { "<leader>gs", desc = "Stage Hunk" },
   { "<leader>gu", desc = "Undo Stage Hunk" },
@@ -43,7 +43,7 @@ which_key.add({
 })
 -- These were functional commands in the old menu, retained as secondary aliases.
 vim.keymap.set("n", "<leader>q", "<cmd>q!<CR>", { silent = true })
-vim.keymap.set("n", "<leader>gl", function() require("gitsigns").blame_line() end,
+vim.keymap.set("n", "<leader>ga", function() require("gitsigns").blame_line() end,
   { silent = true, desc = "Annotate Line" })
 vim.keymap.set("n", "<leader>gL", function() require("gitsigns").blame() end,
   { silent = true, desc = "Annotate File" })

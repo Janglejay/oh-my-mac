@@ -3,6 +3,7 @@
 from pathlib import Path
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -19,6 +20,8 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
+from lathe_maven_recovery import fetch_missing_releases, snapshot_status
+
 PYTHON = sys.executable
 SCRIPT = Path(__file__).resolve()
 CHILD = None
@@ -26,6 +29,8 @@ POM_FINGERPRINTS = {}
 ANALYSIS_LOMBOK = (1, 18, 38)
 COMPATIBLE_COMPILER = '3.13.0'
 DEPENDENCY_OVERRIDES = 'dependency-overrides.json'
+RECOVERY_BATCHES = 2
+REPOSITORY_SUFFIXES = ('.jar', '.pom', '.xml')
 SKIP = {'.git', '.lathe', 'target', 'node_modules', '.venv', '__pycache__', '.idea', '.gradle',
         '.claude', '.codex', '.agents', '.opencode', '.gitnexus'}
 
@@ -132,7 +137,11 @@ def context(root, repo, args):
     return {'id': identity, 'source': str(root), 'checkout': str(repo or root),
             'git': repo is not None, 'state': str(state), 'build_repository': str(build_repo),
             'build': str(build), 'sandbox': str(sandbox), 'analysis': str(state / 'live'),
-            'cache': str(state / 'cache'), 'model_ready': (state / 'live/.lathe/workspace.json').is_file()}
+            'cache': str(state / 'cache'), 'model_ready': model_available(state)}
+
+
+def model_available(state):
+    return (state / 'live/.lathe/workspace.json').is_file() and not (state / '.cache-evicted').exists()
 
 
 def prepare_paths(info, args):
@@ -208,7 +217,7 @@ def signature(path, info):
         return 'link:' + os.readlink(path)
 
 
-def sync_source():
+def sync_source(changed_paths=None):
     record = TRIAL / 'managed-inputs.json'
     old = json.loads(record.read_text()) if record.exists() else {}
     # Keep the digest ledger readable by older versions and use a disposable
@@ -234,6 +243,10 @@ def sync_source():
         dst_info = input_stamp(dst)
         source_id, target_id = regular_identity(info), regular_identity(dst_info)
         previous = old.get(name)
+        # Some local ledgers stored both identities alongside the digest.
+        # Revalidate the contents and keep writing the portable digest format.
+        if isinstance(previous, list) and len(previous) == 3:
+            previous = previous[0]
         # Compare both identities, including ctime, before trusting a previous
         # hash. Replacements, edits with a restored mtime and links revalidate.
         identity = [previous, source_id, target_id]
@@ -260,6 +273,8 @@ def sync_source():
             if source_id and target_id:
                 next_identities[name] = [expected, source_id, target_id]
     for name, expected, source_id in changes:
+        if changed_paths is not None:
+            changed_paths.add(name)
         dst = BUILD_REPO / name
         if expected is None:
             dst.unlink(missing_ok=True)
@@ -280,16 +295,17 @@ def sync_source():
     return removed_java
 
 
+def build_descriptors(root, *names):
+    yield from (Path(entry.path) for entry in tree_entries(root, set(names).__contains__, SKIP))
+
+
 def validate_outputs(info):
     # Reject explicit destinations escaping the private sandbox before running any build.
     sandbox = Path(info['sandbox']).resolve()
-    for source_pom in CHECKOUT.rglob('pom.xml'):
+    for source_pom in build_descriptors(CHECKOUT, 'pom.xml'):
         if not source_pom.is_relative_to(SOURCE) and not SOURCE.is_relative_to(source_pom.parent):
             continue
-        relative = source_pom.relative_to(CHECKOUT)
-        if any(p in SKIP for p in relative.parts):
-            continue
-        directory = BUILD_REPO / relative.parent
+        directory = BUILD_REPO / source_pom.relative_to(CHECKOUT).parent
         tree = pom(source_pom)
         props = {n.tag: n.text or '' for n in tree.findall('./properties/*')}
         props.update({'basedir': str(directory), 'project.basedir': str(directory),
@@ -315,65 +331,165 @@ def validate_outputs(info):
                 raise RuntimeError('Build output escapes the isolated directory: ' + value)
 
 
-def refresh_local_dependencies():
-    with (RESOURCES / 'vim-trial/repository-sync.lock').open('a+') as lock:
+@contextlib.contextmanager
+def repository_lock(resources=None):
+    root = RESOURCES if resources is None else resources
+    with (root / 'vim-trial/repository-sync.lock').open('a+') as lock:
         fcntl.lockf(lock, fcntl.LOCK_EX)
-        origin = Path.home() / '.m2/repository'
-        for directory, _, files in os.walk(origin):
-            for name in files:
-                src = Path(directory) / name
-                if src.is_symlink() or not name.endswith(('.jar', '.pom', '.xml')):
-                    continue
-                dst = SHARED_REPO / src.relative_to(origin)
-                a = src.stat(); b = dst.stat() if dst.exists() else None
-                if b and (a.st_mtime_ns, a.st_size) == (b.st_mtime_ns, b.st_size):
-                    continue
-                if name.endswith('-sources.jar') and not zipfile.is_zipfile(src):
-                    continue
-                copy_atomic(src, dst)
-        # Cached range metadata may belong to a different mirror ID. Publish only
-        # locally available versions as local metadata; Maven stays strictly offline.
-        handled = set()
-        for metadata in SHARED_REPO.rglob('maven-metadata-*.xml'):
-            directory = metadata.parent
-            if directory in handled:
+        yield
+
+
+def tree_entries(root, matches, skip=()):
+    pending = [os.fspath(root)]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.name in skip:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif matches(entry.name):
+                        yield entry
+        except (FileNotFoundError, PermissionError):
+            continue
+
+
+def sync_repository_file(source, target, source_stat):
+    try:
+        current = os.stat(target)
+    except FileNotFoundError:
+        current = None
+    if current and (current.st_mtime_ns, current.st_size) == (source_stat.st_mtime_ns, source_stat.st_size):
+        return False
+    source, target = Path(source), Path(target)
+    if source.resolve() != source or target.resolve() != target:
+        return False
+    if source.name.endswith('-sources.jar') and not zipfile.is_zipfile(source):
+        return False
+    if source.suffix != '.jar':
+        copy_atomic(source, target)
+        return True
+    from lathe_cache import clone
+    source_id = regular_identity(source_stat)
+    if not source_id:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.lathe-sync-') as staging:
+        tmp = Path(staging) / target.name
+        if not clone(source, tmp):
+            shutil.copy2(source, tmp)
+        if source_id != regular_identity(input_stamp(source)):
+            raise RuntimeError('Source changed during analysis sync, retry: ' + str(source))
+        tmp.replace(target)
+    return True
+
+
+def compact_repository(resources):
+    """Share identical JAR data blocks while keeping the analysis repository independent."""
+    from lathe_cache import merge_file, open_paths
+    resources = Path(resources).expanduser().absolute()
+    mirror = resources / 'vim-trial/m2'
+    origin = Path.home() / '.m2/repository'
+    result = {'scanned': 0, 'merged': 0, 'bytes': 0, 'open': 0}
+    if not mirror.is_dir() or not origin.is_dir():
+        return result
+    if (any(p.resolve() != p for p in (mirror, origin, mirror.parent / 'repository-sync.lock'))
+            or mirror.is_relative_to(origin) or origin.is_relative_to(mirror)):
+        raise ValueError('Expected separate Maven repositories without symlinks')
+    with repository_lock(resources):
+        busy = open_paths()
+        for entry in tree_entries(mirror, lambda name: name.endswith('.jar')):
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            target = Path(entry.path)
+            source = origin / target.relative_to(mirror)
+            result['scanned'] += 1
+            if entry.path in busy or str(source) in busy:
+                result['open'] += 1
                 continue
             try:
-                data = ET.parse(metadata).getroot()
-            except ET.ParseError:
+                if source.resolve() != source or target.resolve() != target or not source.is_file():
+                    continue
+                shared = merge_file(source, target)
+            except FileNotFoundError:
+                # External Maven processes can replace dependencies during the scan.
                 continue
-            if data.find('versioning/versions') is None:
+            if shared:
+                result['merged'] += 1
+                result['bytes'] += shared
+    return result
+
+
+def is_range_metadata(name):
+    return name.startswith('maven-metadata-') and name.endswith('.xml')
+
+
+def refresh_range_metadata():
+    # Cached range metadata may belong to a different mirror ID. Publish only
+    # locally available versions as local metadata; Maven stays strictly offline.
+    handled = set()
+    for entry in tree_entries(SHARED_REPO, is_range_metadata):
+        metadata = Path(entry.path)
+        directory = metadata.parent
+        if directory in handled:
+            continue
+        try:
+            data = ET.parse(metadata).getroot()
+        except ET.ParseError:
+            continue
+        if data.find('versioning/versions') is None:
+            continue
+        group, artifact = data.findtext('groupId'), data.findtext('artifactId')
+        if not group or not artifact:
+            continue
+        handled.add(directory)
+        versions = sorted(p.name for p in directory.iterdir() if p.is_dir()
+                          and any(p.glob(artifact + '-*.pom')))
+        if not versions:
+            continue
+        local = ET.Element('metadata')
+        ET.SubElement(local, 'groupId').text = group
+        ET.SubElement(local, 'artifactId').text = artifact
+        versioning = ET.SubElement(local, 'versioning')
+        entries = ET.SubElement(versioning, 'versions')
+        for version in versions:
+            ET.SubElement(entries, 'version').text = version
+        text = ET.tostring(local, encoding='unicode')
+        target = directory / 'maven-metadata-local.xml'
+        if not target.exists() or target.read_text() != text:
+            temp = target.with_suffix('.xml.tmp')
+            temp.write_text(text)
+            temp.replace(target)
+
+
+def refresh_local_dependencies(watched=None):
+    origin = Path.home() / '.m2/repository'
+    prefix_length = len(os.fspath(origin)) + 1
+    target_prefix = os.fspath(SHARED_REPO) + os.sep
+    with repository_lock():
+        for entry in tree_entries(origin, lambda name: name.endswith(REPOSITORY_SUFFIXES)):
+            try:
+                if not entry.is_symlink():
+                    target = target_prefix + entry.path[prefix_length:]
+                    if sync_repository_file(entry.path, target, entry.stat()) and watched is not None and target in watched:
+                        watched[target] = file_stat(target)
+            except FileNotFoundError:
+                # Maven may replace or remove a file while the cache is being read.
                 continue
-            group, artifact = data.findtext('groupId'), data.findtext('artifactId')
-            if not group or not artifact:
-                continue
-            handled.add(directory)
-            versions = sorted(p.name for p in directory.iterdir() if p.is_dir()
-                              and any(p.glob(artifact + '-*.pom')))
-            if not versions:
-                continue
-            local = ET.Element('metadata')
-            ET.SubElement(local, 'groupId').text = group
-            ET.SubElement(local, 'artifactId').text = artifact
-            versioning = ET.SubElement(local, 'versioning')
-            entries = ET.SubElement(versioning, 'versions')
-            for version in versions:
-                ET.SubElement(entries, 'version').text = version
-            text = ET.tostring(local, encoding='unicode')
-            target = directory / 'maven-metadata-local.xml'
-            if not target.exists() or target.read_text() != text:
-                temp = target.with_suffix('.xml.tmp'); temp.write_text(text); temp.replace(target)
+        refresh_range_metadata()
 
 
 def watch_files(info):
-    paths = [str(p) for p in CHECKOUT.rglob('pom.xml') if not any(x in SKIP for x in p.relative_to(CHECKOUT).parts)]
-    paths += [str(p) for p in CHECKOUT.rglob('lombok.config') if not any(x in SKIP for x in p.relative_to(CHECKOUT).parts)]
+    paths = [str(p) for p in build_descriptors(CHECKOUT, 'pom.xml', 'lombok.config')]
     paths += [str(SOURCE / 'lombok.config'), str(Path.home() / '.m2/settings.xml'),
               str(TRIAL / DEPENDENCY_OVERRIDES)]
     for directory in (SOURCE, *SOURCE.parents):
         paths += [str(directory / '.mvn' / name) for name in ('maven.config', 'jvm.config', 'extensions.xml')]
         if directory == CHECKOUT:
             break
+    if info.get('git'):
+        paths.append(git('rev-parse', '--path-format=absolute', '--git-path', 'HEAD', cwd=CHECKOUT))
     return sorted(set(paths))
 
 
@@ -382,15 +498,15 @@ def file_stat(path):
         s = Path(path).stat()
         return f'{path}:{s.st_size}:{s.st_mtime_ns // 1000000000}:{s.st_mtime_ns % 1000000000}'
     except FileNotFoundError:
-        return path + ':missing'
+        return f'{path}:missing'
 
 
-def missing_dependencies(log):
+def missing_artifacts(log):
     coordinate = re.compile(
         r'([\w-]+(?:\.[\w-]+)*):([\w.-]+):(jar|pom|maven-plugin):'
-        r'(?:([\w.+-]+):)?([\w.+-]+)'
+        r'(?:([\w.+-]+):)?([\w.+-]+)(?=$|[\s,;)])'
     )
-    paths, first = set(), None
+    artifacts = {}
     for line in log.splitlines():
         if not (re.match(r'^\[ERROR\]\s+dependency:', line)
                 or (line.startswith('[ERROR]') and re.search(
@@ -400,16 +516,90 @@ def missing_dependencies(log):
         for group, artifact, kind, classifier, version in coordinate.findall(line):
             if artifact in {'.', '..'} or version in {'.', '..'}:
                 continue
-            identifier = f'{group}:{artifact}:{version}'
-            first = first or identifier
             relative = Path(group.replace('.', '/')) / artifact / version
             stem = f'{artifact}-{version}'
-            names = [stem + '.pom']
+            paths = artifacts.setdefault(f'{group}:{artifact}:{version}', set())
+            paths.add(relative / (stem + '.pom'))
             if kind != 'pom':
-                names.append(stem + (f'-{classifier}' if classifier else '') + '.jar')
-            for repository in (Path.home() / '.m2/repository', SHARED_REPO):
-                paths.update(str(repository / relative / name) for name in names)
-    return first, paths
+                paths.add(relative / (stem + (f'-{classifier}' if classifier else '') + '.jar'))
+    return artifacts
+
+
+def missing_dependencies(log):
+    artifacts = missing_artifacts(log)
+    repositories = (Path.home() / '.m2/repository', SHARED_REPO)
+    return next(iter(artifacts), None), {
+        str(repo / path) for repo in repositories for paths in artifacts.values() for path in paths
+    }
+
+
+def recover_maven_artifacts(attempt_log, initial_stats, log, *, started_ns=0):
+    origin = Path.home() / '.m2/repository'
+
+    def changed_after_start(path):
+        target = SHARED_REPO / path
+        try:
+            return target.stat().st_ctime_ns >= started_ns if started_ns else False
+        except FileNotFoundError:
+            return False
+
+    groups = missing_artifacts(attempt_log).values()
+    candidates = {path for paths in groups
+                  if any(not (SHARED_REPO / p).is_file() or changed_after_start(p) for p in paths)
+                  for path in paths}
+    if not candidates:
+        return False
+    available = {path for path in candidates if (origin / path).is_file()}
+    missing = {path for path in candidates - available if not (SHARED_REPO / path).is_file()}
+    if missing:
+        fetched, notes = fetch_missing_releases(missing, origin, origin.parent / 'settings.xml',
+                                               RESOURCES / 'vim-trial/release-recovery')
+        available.update(fetched)
+    else:
+        notes = []
+    synchronized = []
+    with repository_lock():
+        for path in sorted(available):
+            source, target = origin / path, SHARED_REPO / path
+            if source.resolve() != source or target.resolve() != target:
+                continue
+            try:
+                changed = sync_repository_file(source, target, source.stat())
+            except FileNotFoundError:
+                continue
+            target_stamp = file_stat(target)
+            if changed or changed_after_start(path):
+                synchronized.append(path)
+                initial_stats[str(target)] = target_stamp
+                # Record the source version the build consumed, so an external edit can still trigger refresh.
+                initial_stats[str(source)] = str(source) + target_stamp[len(str(target)):]
+    if notes or synchronized:
+        with log.open('a') as stream:
+            for message in notes:
+                stream.write(f'[lathe] {message}\n')
+            if synchronized:
+                stream.write(f'[lathe] Recovered {len(synchronized)} Maven files. Retrying offline.\n')
+    return bool(synchronized)
+
+
+def read_log_attempt(log, offset):
+    with log.open('rb') as stream:
+        stream.seek(offset)
+        return stream.read().decode(errors='replace')
+
+
+def capture_maven(command, log, initial_stats, recovery_attempts):
+    while True:
+        offset = log.stat().st_size
+        started = time.time_ns()
+        code = owned([*command, 'process-test-classes'], WORKTREE, log)
+        attempt_log = read_log_attempt(log, offset)
+        if code != 1 or not recovery_attempts or not recover_maven_artifacts(
+                attempt_log, initial_stats, log, started_ns=started):
+            return code, attempt_log, recovery_attempts
+        recovery_attempts -= 1
+        # The first invocation already ran any requested clean goal.
+        command = [arg for arg in command if arg != 'clean']
 
 
 CRC_TABLE = []
@@ -491,10 +681,10 @@ def build_compatibility(compatibility, build_jdk, overrides, log):
     records = json.loads((TRIAL / 'managed-inputs.json').read_text())
     changes = {}
     applied = []
-    for path in BUILD_REPO.rglob('pom.xml'):
+    for path in build_descriptors(BUILD_REPO, 'pom.xml'):
         rel = path.relative_to(BUILD_REPO)
         original = CHECKOUT / rel
-        if any(part in SKIP for part in rel.parts) or not original.is_file():
+        if not original.is_file():
             continue
         if not original.is_relative_to(SOURCE) and not SOURCE.is_relative_to(original.parent):
             continue
@@ -701,6 +891,8 @@ def publish_live(stale_params=()):
                 if original.exists():
                     watched.add(str(original))
                     watched.add(str(original.with_suffix(".pom")))
+                if 'SNAPSHOT' in path.name:
+                    watched.update({str(path), str(original), str(original.with_suffix(".pom"))})
     workspace["workspaceRoot"] = str(LIVE)
     # Same-coordinate SNAPSHOT jars may change without a classpath string change.
     # The pinned server ignores unknown fields but reloads on manifest content change.
@@ -724,12 +916,37 @@ def publish_live(stale_params=()):
                 time.sleep(0.15)
         # Replace complete files, keep the lock inode, and publish the manifest last.
         staged = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
-        for p in destination.rglob("*"):
-            if p.is_file() and p.name != "write.lock" and p.relative_to(destination) not in staged:
-                p.unlink()
-        for rel in sorted(staged - {Path("workspace.json")}):
-            copy_atomic(stage / rel, destination / rel)
-        copy_atomic(stage / "workspace.json", destination / "workspace.json")
+        # Hard links keep the previous files available without copying the index.
+        with tempfile.TemporaryDirectory(dir=LIVE, prefix='.rollback-') as scratch:
+            backups = {}
+            added = []
+            for path in destination.rglob("*"):
+                if path.is_file() and path.name != "write.lock":
+                    backup = Path(scratch) / path.relative_to(destination)
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(path, backup, follow_symlinks=False)
+                    backups[path] = backup
+            try:
+                for path in backups:
+                    if path.relative_to(destination) not in staged:
+                        path.unlink()
+                for rel in [*sorted(staged - {Path("workspace.json")}), Path("workspace.json")]:
+                    target = destination / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if target not in backups:
+                        added.append(target)
+                    try:
+                        (stage / rel).replace(target)
+                    except OSError as error:
+                        if error.errno != errno.EXDEV:
+                            raise
+                        copy_atomic(stage / rel, target)
+            except BaseException:
+                for path in added:
+                    path.unlink(missing_ok=True)
+                for path, backup in backups.items():
+                    os.replace(backup, path)
+                raise
     values = []
     for name in sorted(watched):
         path = Path(name)
@@ -840,13 +1057,78 @@ def analysis_parameters(build_jdk, maven_java, log, stale_params):
 
 
 def prepare(info, args):
-    global BUILD_ENV
+    from lathe_cache import mark
     prepare_paths(info, args)
-    guard = (TRIAL / 'prepare.lock').open('a+')
-    try:
-        fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return {**info, 'status': 'busy'}, 75
+    mark(TRIAL / 'last-used')
+    with (TRIAL / 'prepare.lock').open('a+') as guard:
+        try:
+            fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {**info, 'status': 'busy'}, 75
+        result, code = prepare_locked(info, args)
+        if not code:
+            (TRIAL / '.cache-evicted').unlink(missing_ok=True)
+            if not result.get('incremental_modules'):
+                mark(TRIAL / '.share-pending')
+        return result, code
+
+
+def incremental_modules(changed, raw):
+    """Only Java edits inside previously captured modules qualify."""
+    modules = set()
+    for name in changed:
+        path = CHECKOUT / name
+        if not path.is_relative_to(SOURCE) or path.suffix != '.java' or not path.is_file() or path.is_symlink():
+            return []
+        module = next((p for p in path.parents if p.is_relative_to(SOURCE) and (p / 'pom.xml').is_file()), None)
+        if not module or module == SOURCE or not path.is_relative_to(module / 'src/main/java'):
+            return []
+        rel = module.relative_to(SOURCE).as_posix()
+        if not re.fullmatch(r'[\w][\w.-]*(?:/[\w][\w.-]*)*', rel):
+            return []
+        if not (raw / rel / 'lsp-params-classes.json').is_file():
+            return []
+        modules.add(rel)
+    return sorted(modules)
+
+
+def compile_modules(command, modules, raw, log):
+    # Running the aggregator sync under -pl can prune unrelated modules.
+    # Stop at test-compile and require an intact full-reactor manifest.
+    manifest = raw / 'workspace.json'
+    previous = digest(manifest)
+    params = set(raw.rglob('lsp-params-*.json'))
+    if not previous or not params:
+        return False
+    started = time.time_ns()
+    code = owned([*command, '-pl', ','.join(modules), '-am', '-amd', 'test-compile'], WORKTREE, log)
+    if code == 124:
+        raise TimeoutError('Module compilation timed out')
+    return (code == 0 and previous == digest(manifest) and params == set(raw.rglob('lsp-params-*.json'))
+            and all((raw / module / 'lsp-params-classes.json').stat().st_mtime_ns >= started for module in modules))
+
+
+def snapshot_diagnostic(coordinate, paths):
+    if not coordinate or not coordinate.endswith('-SNAPSHOT'):
+        return None
+    # Only examine the authorized reactor. Never run an unrelated project's POM.
+    for path in paths:
+        descriptor = Path(path)
+        if descriptor.name != 'pom.xml' or not descriptor.is_relative_to(CHECKOUT):
+            continue
+        try:
+            tree = pom(descriptor)
+        except (OSError, ET.ParseError):
+            continue
+        gav = (tree.findtext('groupId') or tree.findtext('parent/groupId'), tree.findtext('artifactId'),
+               tree.findtext('version') or tree.findtext('parent/version'))
+        if gav == tuple(coordinate.split(':')):
+            return 'Matching source in checkout; check reactor membership'
+    return 'Install the exact SNAPSHOT in local Maven cache'
+
+
+def prepare_locked(info, args):
+    global BUILD_ENV
     signal.signal(signal.SIGTERM, stop_owned_child); signal.signal(signal.SIGINT, stop_owned_child)
     if BUILD_REPO.is_relative_to(CHECKOUT):
         raise RuntimeError('Analysis build directory must be outside the original checkout')
@@ -873,6 +1155,8 @@ def prepare(info, args):
                  'LATHE_CACHE': str(TRIAL / 'cache'), 'GIT_OPTIONAL_LOCKS': '0'}
     for name in ('MAVEN_OPTS', 'JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS'):
         BUILD_ENV.pop(name, None)
+    attempt_log, fallback_log = None, ''
+    recovery_attempts = RECOVERY_BATCHES
     try:
         # Worktree creation is the only Git mutation, entirely in the private analysis namespace.
         if info['git'] and not BUILD_REPO.exists():
@@ -881,9 +1165,9 @@ def prepare(info, args):
             if code:
                 raise RuntimeError('Could not create the private Git worktree; see capture.log')
         create_build(info)
-        removed_java = sync_source()
+        changed_paths = set()
+        removed_java = sync_source(changed_paths)
         validate_outputs(info)
-        refresh_local_dependencies()
         overrides = local_dependency_overrides()
         # Maven skips unchanged compiles, so retain their captures. The official
         # full-reactor sync already prunes removed modules and source trees.
@@ -893,10 +1177,19 @@ def prepare(info, args):
         needs_capture = not (raw / 'workspace.json').is_file()
         extension_paths = (RESOURCES / 'extension-classpath.txt').read_text().strip().split(os.pathsep)
         extension = os.pathsep.join(str(SHARED_REPO / Path(p).relative_to(RESOURCES / 'm2')) for p in extension_paths)
-        clean = (args.clean or removed_java or needs_capture or old_state.get('navigation_only')
+        clean = (args.clean or removed_java or needs_capture or (TRIAL / '.cache-evicted').exists()
+                 or old_state.get('navigation_only')
+                 or old_state.get('partial_model')
                  or (old_state.get('input_stats') and build_changed))
         navigation_only = False
         manifest = raw / 'workspace.json'
+        modules = []
+        if (not clean and old_state.get('status') == 'ready' and info.get('model_ready')
+                and not overrides and not configuration_changed
+                and old_state.get('manifest_digest') == digest(manifest)):
+            modules = incremental_modules(changed_paths, raw)
+        if not modules:
+            refresh_local_dependencies(initial_stats)
         for attempt in range(4):
             result['capture_compatibility'] = compatibility
             build_jdk = capture_jdk(compatibility)
@@ -907,7 +1200,7 @@ def prepare(info, args):
                         and not any(reactor.iter('lathe.disabled'))):
                     # An aggregator that is not a module parent can run lathe:init after its modules.
                     raw.mkdir()
-            command = ['/opt/homebrew/bin/mvn', '-o', '-B', '-ntp',
+            command = ['/opt/homebrew/bin/mvn', '-o', '-B', '-ntp', '--fail-at-end',
                        '-Dmaven.repo.local=' + str(SHARED_REPO), '-Dmaven.ext.class.path=' + extension,
                        '-Dlathe.cache=' + str(TRIAL / 'cache'), '-Dlathe.disabled=false',
                        '-Dmaven.compiler.fork=true', '-Dmaven.compiler.executable=' + str(build_jdk / 'bin/javac'),
@@ -915,18 +1208,23 @@ def prepare(info, args):
             if not compatibility['maven_java']:
                 command.extend(['-Dmaven.compiler.source=1.8', '-Dmaven.compiler.target=1.8', '-Dmaven.compiler.release='])
             if navigation_only:
-                command.extend(['--fail-at-end', '-Dmaven.compiler.failOnError=false'])
+                command.append('-Dmaven.compiler.failOnError=false')
             if clean or attempt:
                 command.append('clean')
-            offset = log.stat().st_size
             previous_manifest = file_stat(str(manifest))
             attempt_started_ns = time.time_ns()
-            code = owned([*command, 'process-test-classes'], WORKTREE, log)
+            if modules and not attempt and compile_modules(command, modules, raw, log):
+                result['incremental_modules'] = modules
+                code, attempt_log = 0, ''
+                break
+            if modules and not attempt:
+                refresh_local_dependencies(initial_stats)
+                command.append('clean')
+                with log.open('a') as stream:
+                    stream.write('[lathe] Module capture incomplete; refreshing full reactor.\n')
+            code, attempt_log, recovery_attempts = capture_maven(command, log, initial_stats, recovery_attempts)
             if code == 0:
                 break
-            with log.open('rb') as stream:
-                stream.seek(offset)
-                attempt_log = stream.read().decode(errors='replace')
             retry = capture_compatibility(attempt_log, compatibility)
             if retry == compatibility:
                 # Lathe still records javac parameters when Java source has unresolved symbols.
@@ -937,9 +1235,36 @@ def prepare(info, args):
             else:
                 compatibility = retry
             sync_source()
+        if code == 124:
+            raise TimeoutError('Maven timed out')
         # A failed reactor can still sync an index for its independent modules. Only
         # publish a manifest written by this invocation, and keep Maven's failure visible.
-        partial_model = bool(code and navigation_only and manifest.is_file()
+        first_missing, dependency_watch = missing_dependencies(attempt_log) if code else (None, set())
+        compilation_failed = code == 1 and 'COMPILATION ERROR' in attempt_log
+        if code == 1 and (first_missing or compilation_failed) and (
+                not manifest.is_file() or file_stat(str(manifest)) == previous_manifest):
+            # The pinned extension's aggregator sync resolves every project's
+            # dependencies before entering the mojo. Capture compiler inputs
+            # before that phase, then sync only the projects that reached javac.
+            attempt_started_ns = time.time_ns()
+            previous_manifest = file_stat(str(manifest))
+            sync_command = [arg for arg in command if arg != 'clean']
+            offset = log.stat().st_size
+            captured = owned([*sync_command, 'clean', 'test-compile'], WORKTREE, log)
+            fallback_log = read_log_attempt(log, offset)
+            _, additional_watch = missing_dependencies(fallback_log)
+            dependency_watch.update(additional_watch)
+            if captured in (0, 1):
+                modules = {p.parent.relative_to(raw).as_posix() for p in raw.rglob('lsp-params-*.json')
+                           if p.stat().st_mtime_ns >= attempt_started_ns}
+                if modules and all(',' not in module for module in modules):
+                    selection = ','.join(['.', *sorted(modules - {'.'})])
+                    # Preserve the original dependency error for status and diagnostics.
+                    sync_code = owned([*sync_command, '-Dlathe.sync.force=true', '-pl', selection,
+                                       'process-test-classes'], WORKTREE, log)
+                    if sync_code != 0:
+                        raise RuntimeError('Could not sync the independent Maven modules; see capture.log')
+        partial_model = bool(code == 1 and (navigation_only or first_missing or compilation_failed) and manifest.is_file()
                              and file_stat(str(manifest)) != previous_manifest)
         if code != 0 and not partial_model:
             raise RuntimeError('Offline Maven capture failed; original POM and Lombok were not changed')
@@ -961,17 +1286,24 @@ def prepare(info, args):
         live_state = json.loads((LIVE / 'live-state.json').read_text())
         extra = {name: value for name, value in zip(live_state['watch'], live_state['watch_values'])}
         extra.update(initial_stats)
+        result['input_stats'] = extra
+        for path in dependency_watch:
+            extra.setdefault(path, file_stat(path))
         live_state['watch'] = sorted(extra)
         live_state['watch_values'] = [extra[p] for p in live_state['watch']]
         atomic_json(LIVE / 'live-state.json', live_state)
-        result.update(status='ready', model_ready=True, java_releases=releases,
+        result.update(status='ready', model_ready=True, java_releases=releases, manifest_digest=digest(manifest),
                       navigation_only=navigation_only, partial_model=partial_model,
                       dependency_override_count=len(applied_overrides),
                       watch=live_state['watch'], watch_values=live_state['watch_values'])
+        if first_missing:
+            result.update(missing_dependency=first_missing, dependency_watch=sorted(dependency_watch), log=str(log))
     except BaseException as error:
-        result.update(status='failed', error=str(error), model_ready=(LIVE / '.lathe/workspace.json').is_file())
-        text = log.read_text() if log.exists() else ''
-        first_missing, dependency_watch = missing_dependencies(text)
+        result.update(status='failed', error=str(error), model_ready=model_available(TRIAL))
+        result['retryable'] = (isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+                               or str(error).startswith(('Source changed during analysis sync', 'Lathe is busy;')))
+        text = attempt_log if attempt_log is not None else (log.read_text(errors='replace') if log.exists() else '')
+        first_missing, dependency_watch = missing_dependencies(text + '\n' + fallback_log)
         if first_missing:
             result['missing_dependency'] = first_missing
         result['dependency_watch'] = sorted(dependency_watch)
@@ -980,6 +1312,10 @@ def prepare(info, args):
         if isinstance(error, (SystemExit, KeyboardInterrupt)):
             result['error'] = 'Preparation cancelled'
         result['log'] = str(log)
+    hint = snapshot_diagnostic(result.get('missing_dependency'), initial_watch)
+    if hint:
+        mirror = snapshot_status(result['missing_dependency'], Path.home() / '.m2/settings.xml')
+        result['snapshot_hint'] = f'{hint} · {mirror}'
     result['seconds'] = round(time.monotonic() - started, 3)
     result.pop('pid', None)
     atomic_json(TRIAL / 'state.json', result)
@@ -1008,12 +1344,19 @@ def main():
             state_file = Path(info['state']) / 'state.json'
             if state_file.exists():
                 state = json.loads(state_file.read_text())
+                if info['git'] and info['model_ready'] and not any(
+                        Path(path).name == 'HEAD' for path in state.get('watch', [])):
+                    # Upgrade older models without an unconditional Maven run.
+                    head = git('rev-parse', '--path-format=absolute', '--git-path', 'HEAD', cwd=repo)
+                    state.setdefault('watch', []).append(head)
+                    state.setdefault('watch_values', []).append(file_stat(head))
                 override_file = str(Path(info['state']) / DEPENDENCY_OVERRIDES)
                 attempted = state.get('input_stats', {}).get(override_file, override_file + ':missing')
                 if info['model_ready'] and file_stat(override_file) != attempted:
                     info['needs_analysis_refresh'] = True
                 for key in ('status', 'watch', 'watch_values', 'error', 'log', 'missing_dependency',
-                            'java_releases', 'navigation_only', 'partial_model', 'dependency_override_count'):
+                            'java_releases', 'navigation_only', 'partial_model', 'dependency_override_count',
+                            'snapshot_hint', 'incremental_modules', 'retryable', 'pid'):
                     if key in state:
                         info[key] = state[key]
             print(json.dumps(info, ensure_ascii=False)); return 0

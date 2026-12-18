@@ -1,4 +1,32 @@
 local M = {}
+local merge_seeds = {}
+local seed_tracking_installed = false
+
+local function file_format(buf)
+  local opts = vim.bo[buf]
+  return { opts.fileformat, opts.fileencoding, opts.bomb, opts.endofline }
+end
+
+function M.setup_merge_seed_tracking()
+  if seed_tracking_installed then return end
+  local result = require('codediff.ui.conflict.view.result')
+  local set_inputs = result.set_inputs
+  result.set_inputs = function(session, ...)
+    set_inputs(session, ...)
+    local buf, lines = session.result_bufnr, session.result_base_lines
+    merge_seeds[buf] = {
+      lines = #lines > 0 and lines or { '' },
+      format = file_format(buf),
+      path = vim.api.nvim_buf_get_name(buf),
+    }
+  end
+  local group = vim.api.nvim_create_augroup('UserGitMergeSeeds', { clear = true })
+  vim.api.nvim_create_autocmd({ 'BufReadPost', 'BufUnload', 'BufWipeout' }, {
+    group = group,
+    callback = function(event) merge_seeds[event.buf] = nil end,
+  })
+  seed_tracking_installed = true
+end
 
 local function git(root, args)
   local command = { 'git', '-C', root, '--literal-pathspecs' }
@@ -165,8 +193,35 @@ function M.reset()
   notify('Reverted: ' .. relative .. ' (base: ' .. base .. ')')
 end
 
+local function pristine_merge_result(buf, name)
+  local seed = merge_seeds[buf]
+  -- CodeDiff sets 'modified' even when Result still contains only its generated text.
+  return seed and seed.path == name and vim.deep_equal(seed.format, file_format(buf))
+    and vim.deep_equal(seed.lines, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+end
+
+local function abortable_buffers(root, session)
+  local generated = {}
+  local prefix = root .. '/'
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified then
+      local name = vim.api.nvim_buf_get_name(buf)
+      if vim.startswith(name, prefix) or vim.startswith(vim.uv.fs_realpath(name) or '', prefix)
+          or session and buf == session.result_bufnr then
+        if not pristine_merge_result(buf, name) then
+          notify('Save or discard unsaved changes in this repository before aborting the merge', vim.log.levels.WARN)
+          return nil
+        end
+        generated[buf] = name
+      end
+    end
+  end
+  return generated
+end
+
 function M.abort_merge()
-  local session = session_at(vim.api.nvim_get_current_tabpage())
+  local tab = vim.api.nvim_get_current_tabpage()
+  local session = session_at(tab)
   local name = vim.api.nvim_buf_get_name(0)
   local seed = session and session.git_root or (vim.bo.buftype == '' and name ~= '' and vim.fs.dirname(name)) or vim.fn.getcwd()
   local repo = git(seed, { 'rev-parse', '--show-toplevel' })
@@ -174,13 +229,7 @@ function M.abort_merge()
   local root = vim.trim(repo.stdout)
   local head = git(root, { 'rev-parse', '--verify', 'MERGE_HEAD' })
   if head.code ~= 0 then notify('No Git merge is in progress', vim.log.levels.WARN); return end
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    local name = vim.api.nvim_buf_get_name(buf)
-    if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified
-        and (vim.startswith(name, root .. '/') or session and buf == session.result_bufnr) then
-      notify('Save or discard unsaved changes in this repository before aborting the merge', vim.log.levels.WARN); return
-    end
-  end
+  if not abortable_buffers(root, session) then return end
   local status = git(root, { 'status', '--porcelain=v1', '-z', '--untracked-files=all' })
   if status.code ~= 0 then notify('Could not read Git status', vim.log.levels.ERROR); return end
   if not confirm_at_top('Abort Merge', {
@@ -195,10 +244,35 @@ function M.abort_merge()
   if current.code ~= 0 or current.stdout ~= status.stdout or current_head.stdout ~= head.stdout then
     notify('The merge state changed. Try again', vim.log.levels.WARN); return
   end
+  local generated = abortable_buffers(root, session)
+  if not generated then return end
   local result = git(root, { 'merge', '--abort' })
   if result.code ~= 0 then notify('Could not abort merge: ' .. vim.trim(result.stderr or ''), vim.log.levels.ERROR); return end
+  local reload_failed = false
+  for buf, path in pairs(generated) do
+    if vim.api.nvim_buf_is_loaded(buf) and vim.api.nvim_buf_get_name(buf) == path then
+      if not pristine_merge_result(buf, path) or not pcall(vim.api.nvim_buf_call, buf, function()
+        vim.cmd('silent keepalt edit!')
+      end) then
+        reload_failed = true
+      end
+    end
+  end
   vim.cmd('silent! checktime')
-  if session and session.panel and session.panel.update_files then session.panel:update_files() end
+  if reload_failed then
+    notify('Merge aborted, but a Result buffer could not be reloaded safely', vim.log.levels.WARN)
+    return
+  end
+  for _, diff_tab in ipairs(vim.api.nvim_list_tabpages()) do
+    local active = session_at(diff_tab)
+    if active and active.git_root and (vim.uv.fs_realpath(active.git_root) or active.git_root) == root then
+      if active.merge and not active.exit_on_close then
+        require('codediff.ui.lifecycle').close(diff_tab)
+      elseif active.panel then
+        require('codediff.ui.refresh').request(diff_tab, { full = true })
+      end
+    end
+  end
   notify('Merge aborted')
 end
 

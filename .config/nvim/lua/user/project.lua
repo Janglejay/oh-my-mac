@@ -97,6 +97,28 @@ function M.entry_file(root)
   end
 end
 
+function M.is_placeholder(buf)
+  return vim.api.nvim_buf_get_name(buf) == "" and vim.bo[buf].buftype == "" and not vim.bo[buf].modified
+    and vim.b[buf].project_placeholder_tick == vim.api.nvim_buf_get_changedtick(buf)
+end
+
+-- Keep the editor window. Editing (even followed by undo) changes the tick.
+local function mark_placeholder(buf)
+  local api = vim.api
+  if not api.nvim_buf_is_loaded(buf) or api.nvim_buf_get_name(buf) ~= "" or not vim.bo[buf].buflisted
+      or vim.bo[buf].buftype ~= "" or vim.bo[buf].modified or api.nvim_buf_line_count(buf) ~= 1
+      or api.nvim_buf_get_lines(buf, 0, 1, false)[1] ~= "" then return end
+  vim.b[buf].project_placeholder_tick = api.nvim_buf_get_changedtick(buf)
+  -- Exclude abandoned placeholders from :bnext, but allow explicit reuse via :buffer #.
+  api.nvim_create_autocmd("BufHidden", { buffer = buf, callback = function()
+    if not M.is_placeholder(buf) then return true end
+    vim.bo[buf].buflisted = false
+    api.nvim_create_autocmd("BufWinEnter", { buffer = buf, once = true, callback = function()
+      vim.bo[buf].buflisted = true
+    end })
+  end })
+end
+
 local function open_recent()
   if not vim.g.neovide or vim.fn.argc() > 0 or vim.v.this_session ~= "" or vim.tbl_contains(vim.v.argv, "-") then return end
   if vim.api.nvim_buf_get_name(0) ~= "" or vim.bo.buftype ~= "" or vim.bo.modified
@@ -113,7 +135,7 @@ local function open_recent()
 end
 
 local function set_tab_root(root)
-  if vim.fn.getcwd(-1, 0) ~= root or vim.fn.haslocaldir(-1, 0) ~= 2 then
+  if vim.fn.getcwd(-1, 0) ~= root or vim.fn.haslocaldir(-1, 0) == 0 then
     -- Snacks listens for DirChanged in every open Explorer, including other tabs.
     vim.cmd.tcd({ args = { root }, magic = { file = false, bar = false }, mods = { noautocmd = true } })
     if package.loaded["snacks.picker"] then
@@ -129,17 +151,115 @@ local function set_tab_root(root)
   end
 end
 
-function M.switch()
-  local windows = require("user.project_windows")
-  local items, seen = {}, {}
-  for _, window in ipairs(windows.open()) do
-    local root = window.root
-    if not seen[root] or window.pid == vim.uv.os_getpid() then
-      local item = { root = root, window = window, text = vim.fs.basename(root), file = root }
-      local index = seen[root] or #items + 1
-      items[index], seen[root] = item, index
+local function tab_root(tab)
+  local diff = package.loaded["codediff.ui.lifecycle"]
+  local session = diff and diff.get_session(tab)
+  if session and session.git_root then return session.git_root end
+  if vim.t[tab].project_root then return vim.t[tab].project_root end
+  local win = vim.api.nvim_tabpage_get_win(tab)
+  local buf = vim.api.nvim_win_get_buf(win)
+  local root = vim.bo[buf].buftype == "" and M.find_project_root(vim.api.nvim_buf_get_name(buf))
+  if root then return root end
+  -- Opening a directory with vi leaves the editor unnamed. Snacks owns the
+  -- directory, and the shell's working directory may be its parent.
+  if package.loaded["snacks.picker"] then
+    for _, tree in ipairs(Snacks.picker.get({ source = "explorer", tab = false })) do
+      local list = tree.list.win
+      if list:win_valid() and vim.api.nvim_win_get_tabpage(list.win) == tab then
+        local dir = vim.uv.fs_realpath(tree:cwd())
+        if dir and dir ~= home then return M.find_project_root(dir) or dir end
+      end
     end
   end
+  return M.find_project_root(vim.fn.getcwd(-1, vim.api.nvim_tabpage_get_number(tab)))
+end
+
+-- Switch a live workspace without unloading buffers or sourcing a session script.
+local function open_local(item)
+  if vim.fn.isdirectory(item.root) ~= 1 then
+    vim.notify("Switch Project: directory no longer exists", vim.log.levels.WARN)
+    return
+  end
+  local current = vim.api.nvim_get_current_tabpage()
+  local tab = item.tab
+  if tab == current then return end
+  local source = tab_root(current)
+  if source and vim.fn.isdirectory(source) == 1 then
+    vim.t.project_root = source
+    set_tab_root(source)
+  end
+  if tab and vim.api.nvim_tabpage_is_valid(tab) and tab_root(tab) == item.root then
+    vim.api.nvim_set_current_tabpage(tab)
+    vim.t.project_root = item.root
+    set_tab_root(item.root)
+    return
+  end
+  local file = item.entry or (M.find_project_root(item.root) and M.entry_file(item.root))
+  vim.cmd.tabnew()
+  vim.t.project_root = item.root
+  set_tab_root(item.root)
+  if file then
+    vim.cmd.edit({ args = { file }, magic = { file = false, bar = false } })
+  else
+    mark_placeholder(vim.api.nvim_get_current_buf())
+    Snacks.explorer({ cwd = item.root })
+  end
+end
+
+local function projects(windows)
+  local items, seen = {}, {}
+  local pid = vim.uv.os_getpid()
+  local function add(root, item)
+    item.root, item.text, item.file = root, vim.fs.basename(root), root
+    item.priority = item.current and 0 or item.tab and 2 or 1
+    local index = seen[root] or #items + 1
+    items[index], seen[root] = item, index
+  end
+  for _, window in ipairs(windows.open()) do
+    local root = window.root
+    if not seen[root] or window.pid == pid then
+      add(root, { window = window, current = window.pid == pid, time = tonumber(window.focused_at) or 0 })
+    end
+  end
+  if not vim.g.neovide then
+    -- A GUI project is only a directory suggestion here. Local tabs win,
+    -- including the most recently visited Diff tab for the same checkout.
+    for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+      local root = tab_root(tab)
+      local previous = items[seen[root]]
+      local current = tab == vim.api.nvim_get_current_tabpage()
+      local time = vim.t[tab].project_visit or 0
+      if root and (current or not previous or not previous.tab or (not previous.current and time > previous.time)) then
+        add(root, { tab = tab, current = current, time = time })
+      end
+    end
+    -- A terminal in another process can suggest a directory, never an RPC target.
+    for _, peer in ipairs(windows.terminals()) do
+      if peer.pid ~= pid and not seen[peer.root] and vim.fn.isdirectory(peer.root) == 1 then
+        add(peer.root, { time = tonumber(peer.focused_at) or 0 })
+      end
+    end
+    local directories = {}
+    for _, buf in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+      if vim.bo[buf.bufnr].buftype == "" and buf.name ~= "" then
+        local dir = vim.fs.dirname(buf.name)
+        if directories[dir] == nil then directories[dir] = M.find_project_root(buf.name) or false end
+        local root = directories[dir]
+        if root and not seen[root] then add(root, { entry = buf.name, time = 0 }) end
+      end
+    end
+  end
+  table.sort(items, function(a, b)
+    if a.priority ~= b.priority then return a.priority > b.priority end
+    if a.time == b.time then return seen[a.root] < seen[b.root] end
+    return a.time > b.time
+  end)
+  return items
+end
+
+function M.switch()
+  local windows = require("user.project_windows")
+  local items = projects(windows)
   if #items == 0 then
     vim.notify("Switch Project: no open project windows", vim.log.levels.INFO)
     return
@@ -157,6 +277,7 @@ function M.switch()
       confirm = function(picker, item)
         picker:close()
         if not item then return end
+        if not vim.g.neovide then return open_local(item) end
         local window = windows.find(item.root, item.window.pid)
         if not window or not windows.focus(window) then
           vim.notify("Switch Project: the project window is unavailable", vim.log.levels.WARN)
@@ -185,6 +306,10 @@ function M.root(bufnr)
 end
 
 function M.update(bufnr)
+  if vim.t.project_root and vim.fn.isdirectory(vim.t.project_root) == 1 then
+    set_tab_root(vim.t.project_root)
+    return vim.t.project_root
+  end
   local root = M.root(bufnr)
   if root then
     if vim.g.neovide then
@@ -199,6 +324,14 @@ end
 function M.setup()
   vim.opt.autochdir = false
   local group = vim.api.nvim_create_augroup("UserProjectRoot", { clear = true })
+  if not vim.g.neovide then
+    require("user.project_windows").track_terminal(group, function()
+      return tab_root(vim.api.nvim_get_current_tabpage())
+    end)
+    vim.api.nvim_create_autocmd("TabLeave", { group = group, callback = function()
+      vim.t.project_visit = vim.uv.hrtime()
+    end })
+  end
   vim.api.nvim_create_autocmd({ "VimEnter", "BufEnter" }, {
     group = group,
     nested = not not vim.g.neovide,
@@ -209,7 +342,19 @@ function M.setup()
       end
     end,
   })
-  vim.api.nvim_create_autocmd("VimEnter", { group = group, once = true, nested = true, callback = open_recent })
+  -- Snacks may already have moved focus to the tree by VimEnter.
+  local initial = vim.api.nvim_get_current_buf()
+  -- Closing the last file with Snacks creates an already loaded empty buffer.
+  -- Explicit :enew buffers aren't loaded yet at BufNew.
+  vim.api.nvim_create_autocmd("BufNew", { group = group, callback = function(ev)
+    if ev.file == "" and vim.v.vim_did_enter == 1 then mark_placeholder(ev.buf) end
+  end })
+  vim.api.nvim_create_autocmd("VimEnter", { group = group, once = true, nested = true, callback = function()
+    open_recent()
+    if vim.v.this_session == "" and not vim.tbl_contains(vim.v.argv, "-") then
+      mark_placeholder(initial)
+    end
+  end })
   if vim.g.neovide then
     local windows = require("user.project_windows")
     local function register()
@@ -223,6 +368,7 @@ function M.setup()
     vim.api.nvim_create_autocmd({ "VimEnter", "UIEnter", "BufEnter" }, { group = group, callback = function()
       if vim.v.vim_did_enter == 1 then vim.schedule(register) end
     end })
+    vim.api.nvim_create_autocmd("FocusGained", { group = group, callback = windows.focused })
     vim.api.nvim_create_autocmd("UILeave", { group = group, callback = function()
       windows.unregister(vim.v.event.chan)
     end })
@@ -232,7 +378,7 @@ function M.setup()
   vim.api.nvim_create_user_command("ProjectRoot", function() M.update(0) end,
     { desc = "Set current project root", force = true })
   vim.api.nvim_create_user_command("SwitchProject", M.switch,
-    { desc = "Focus an open project window", force = true })
+    { desc = "Switch projects in the current editor", force = true })
 end
 
 return M

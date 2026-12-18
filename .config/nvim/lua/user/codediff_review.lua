@@ -1,4 +1,6 @@
 local M = {}
+local panel_ui = require("user.codediff_panel")
+local layout = require("user.panel_layout")
 
 local review_request = 0
 local review_tabs = {}
@@ -6,6 +8,7 @@ local selected_bases = {}
 local pending_reviews = {}
 local explorer_bars = {}
 local merge_key_states = {}
+local review_views = {}
 local refresh_contexts = {}
 local click_name = "UserCodeDiffBaseClick"
 
@@ -16,6 +19,77 @@ end
 local function session_for(tabpage)
   local lib = lifecycle()
   return lib and lib.get_session(tabpage)
+end
+
+local function same_panes(snapshot, session)
+  if snapshot.session ~= session then return false end
+  for win, pane in pairs(snapshot.panes) do
+    if not vim.api.nvim_win_is_valid(win) or session[pane.side .. "_win"] ~= win
+        or session[pane.side .. "_bufnr"] ~= pane.buf then
+      return false
+    end
+  end
+  return true
+end
+
+local function save_review_views(tabpage, session, win)
+  if not session or not session.stored_diff_result or session.single_pane or session.layout == "inline" then return end
+  if win ~= session.original_win and win ~= session.modified_win and win ~= session.result_win then return end
+  local previous = review_views[tabpage]
+  if previous and previous.detached and same_panes(previous, session) then return end
+  local panes = {}
+  for _, side in ipairs({ "original", "modified", "result" }) do
+    local pane_win, buf = session[side .. "_win"], session[side .. "_bufnr"]
+    if pane_win then
+      if not vim.api.nvim_win_is_valid(pane_win) or vim.api.nvim_win_get_buf(pane_win) ~= buf
+          or not vim.wo[pane_win].scrollbind then return end
+      panes[pane_win] = { side = side, buf = buf, view = vim.api.nvim_win_call(pane_win, vim.fn.winsaveview) }
+    end
+  end
+  local data = session.panel and session.panel.data
+  review_views[tabpage] = { session = session, panes = panes, selection = data and vim.deepcopy(data.current_selection) }
+end
+
+local function restore_review_views(tabpage, snapshot)
+  local session = session_for(tabpage)
+  if review_views[tabpage] ~= snapshot or not same_panes(snapshot, session) or not session.stored_diff_result then return end
+  for win, pane in pairs(snapshot.panes) do
+    if vim.api.nvim_win_get_buf(win) ~= pane.buf then return end
+  end
+  review_views[tabpage] = nil
+  local current = vim.api.nvim_get_current_win()
+  for win, pane in pairs(snapshot.panes) do
+    vim.wo[win].scrollbind = false
+    vim.api.nvim_win_call(win, function()
+      local view = pane.view
+      if win == current then
+        local cursor = vim.fn.winsaveview()
+        view.lnum, view.col, view.coladd, view.curswant = cursor.lnum, cursor.col, cursor.coladd, cursor.curswant
+      end
+      vim.fn.winrestview(view)
+    end)
+  end
+  for win in pairs(snapshot.panes) do vim.wo[win].scrollbind = true end
+end
+
+local function sync_review_views(tabpage, win)
+  local snapshot = review_views[tabpage]
+  if not snapshot then return end
+  local session = session_for(tabpage)
+  if not same_panes(snapshot, session) or not session.stored_diff_result then
+    review_views[tabpage] = nil
+    return
+  end
+  local pane = snapshot.panes[win]
+  if not pane then return end
+  if vim.api.nvim_win_get_buf(win) ~= pane.buf then
+    -- Keep navigation in the same window for Ctrl-O, without binding its temporary buffer to the diff.
+    snapshot.detached = true
+    vim.wo[win].scrollbind = false
+  elseif snapshot.detached then
+    -- Ctrl-O positions the cursor after entering the buffer.
+    vim.schedule(function() restore_review_views(tabpage, snapshot) end)
+  end
 end
 
 local function default_base()
@@ -68,27 +142,56 @@ local function replaceable_review(tabpage)
   return session
 end
 
+local function open_comparison(root, comparison, tabpage)
+  pending_reviews[1] = {
+    root = root, sha = comparison.sha, base = comparison,
+    old_tab = tabpage, old_session = replaceable_review(tabpage),
+  }
+  vim.api.nvim_cmd({ cmd = "CodeDiff", args = { "--repo", root, comparison.sha } }, {})
+end
+
+local function open_status(root)
+  pending_reviews[1] = nil
+  vim.api.nvim_cmd({ cmd = "CodeDiff", args = { "--repo", root } }, {})
+end
+
 local function open_at_base(root, selection, request, tabpage)
   vim.system({ "git", "-C", root, "rev-parse", "--verify", selection.ref .. "^{commit}" },
     { text = true }, vim.schedule_wrap(function(base)
       if not valid_request(request, tabpage) then return end
       if base.code ~= 0 then
-        vim.notify("Git Diff: comparison base is not available locally: " .. selection.name .. ". Fetch it first.", vim.log.levels.WARN)
+        vim.notify("Git Diff: comparison base is not available locally: " .. selection.name .. ". Fetch it first.",
+          vim.log.levels.WARN)
         return
       end
       local sha = vim.trim(base.stdout or "")
-      selected_bases[root] = { ref = selection.ref, name = selection.name, sha = sha }
-      pending_reviews[1] = {
-        root = root, sha = sha, base = vim.deepcopy(selected_bases[root]),
-        old_tab = tabpage, old_session = replaceable_review(tabpage),
-      }
-      vim.api.nvim_cmd({ cmd = "CodeDiff", args = { "--repo", root, sha } }, {})
+      local comparison = { ref = selection.ref, name = selection.name, sha = sha }
+      selected_bases[root] = comparison
+      open_comparison(root, comparison, tabpage)
     end))
 end
 
--- 未合并时进入原生状态/三方视图；其余情况按所选 ref tip 比较到工作区。
--- 默认基准 origin/master，只读解析仓库和引用，不 fetch、不修改工作区。
-function M.open_branch_review()
+local function open_local_changes(root, request, tabpage)
+  vim.system({ "git", "-C", root, "rev-parse", "--verify", "HEAD" }, { text = true }, vim.schedule_wrap(function(head)
+    if not valid_request(request, tabpage) then return end
+    if head.code ~= 0 then
+      open_status(root)
+      return
+    end
+    local tip = vim.trim(head.stdout)
+    vim.system({ "git", "-C", root, "merge-base", tip, "@{upstream}" }, { text = true }, vim.schedule_wrap(function(base)
+      if not valid_request(request, tabpage) then return end
+      local sha = vim.trim(base.stdout or "")
+      if base.code ~= 0 or sha == tip then
+        open_status(root)
+      else
+        open_comparison(root, { ref = sha, name = "Upstream merge base", sha = sha }, tabpage)
+      end
+    end))
+  end))
+end
+
+local function open_review(local_changes)
   if not require("user.auto_save").flush() then
     vim.notify("Git Diff: Resolve auto-save errors before opening the diff", vim.log.levels.WARN)
     return
@@ -106,13 +209,23 @@ function M.open_branch_review()
       end
       if index.stdout and index.stdout ~= "" then
         -- 保留原生 Git 状态分组，冲突文件可进入三方合并，其他文件仍可审查。
-        pending_reviews[1] = nil
-        vim.api.nvim_cmd({ cmd = "CodeDiff", args = { "--repo", root } }, {})
+        open_status(root)
+      elseif local_changes then
+        open_local_changes(root, request, tabpage)
       else
         open_at_base(root, M.get_base(root), request, tabpage)
       end
     end))
   end)
+end
+
+-- 分支审查在存在未合并文件时进入原生三方视图。
+function M.open_branch_review()
+  open_review()
+end
+
+function M.open_local_review()
+  open_review(true)
 end
 
 function M.pick_base()
@@ -225,6 +338,68 @@ function M.close_review()
   end
 end
 
+--- Keep a surviving local-changes panel usable after the native session disposes its mappings.
+--- @param tabpage number Tab whose comparison panes were closed
+--- @param session table Closing CodeDiff session
+local function keep_explorer(tabpage, session)
+  local panel = session.panel
+  local explorer = panel and panel.name == "explorer" and panel.view
+  if not explorer or not session.git_root or session.merge or next(session.conflict_files or {}) then return end
+  local api = vim.api
+  local win, buf = explorer.winid, explorer.bufnr
+  if not win or not api.nvim_win_is_valid(win) then return end
+  if session.original_win and api.nvim_win_is_valid(session.original_win)
+      and session.modified_win and api.nvim_win_is_valid(session.modified_win) then return end
+  local base = review_tabs[tabpage] and review_tabs[tabpage].base
+  local function still_visible()
+    return not session_for(tabpage) and api.nvim_win_is_valid(win) and api.nvim_win_get_tabpage(win) == tabpage
+      and api.nvim_win_get_buf(win) == buf
+  end
+  vim.schedule(function()
+    if not still_visible() then return end
+    local function select(mouse)
+      if not still_visible() then return end
+      local node = explorer.tree:get_node()
+      local item = node and node.data
+      if not item then return end
+      if item.type == "group" or item.type == "directory" then
+        if mouse then return end
+        if node:is_expanded() then node:collapse() else node:expand() end
+        explorer.tree:render()
+        return
+      end
+
+      local data = vim.deepcopy(panel.data)
+      data.focus_file = item.path
+      data.current_file_path, data.current_file_group, data.current_selection = nil, nil, nil
+      local empty = require("codediff.core.path").empty
+      require("codediff.ui.view").create({
+        panel = { name = "explorer", data = data },
+        git_root = session.git_root, layout = session.layout, exit_on_close = session.exit_on_close,
+        original = empty(), modified = empty(),
+        original_revision = data.base_revision, modified_revision = data.target_revision,
+      }, "")
+      local new_tab = api.nvim_get_current_tabpage()
+      local reopened = session_for(new_tab)
+      if not reopened or new_tab == tabpage then return end
+      if base then review_tabs[new_tab].base = base end
+      vim.schedule(function()
+        if session_for(new_tab) ~= reopened then return end
+        local selection = reopened.panel.data.current_selection
+        -- The native focus hint chooses by path. Preserve the group when a path appears twice.
+        if not require("codediff.ui.refresh.panel").same_selection(selection, item) then
+          require("codediff.ui.refresh").select(new_tab, item)
+        end
+      end)
+      if still_visible() then pcall(api.nvim_win_close, win, false) end
+    end
+    vim.keymap.set("n", "<CR>", function() select(false) end,
+      { buffer = buf, silent = true, nowait = true, desc = "Reopen Diff or Toggle Directory" })
+    vim.keymap.set("n", "<2-LeftMouse>", function() select(true) end,
+      { buffer = buf, silent = true, nowait = true, desc = "Reopen Diff" })
+  end)
+end
+
 local function restore_bar(win)
   local state = explorer_bars[win]
   if state and vim.api.nvim_win_is_valid(win) and vim.wo[win].winbar == state.owned then
@@ -312,6 +487,9 @@ function M.bind_merge_keys(tabpage)
       { "mr", "right", "Resolve using Right" },
       { "ma", "both", "Accept Both (Current Conflict)" },
       { "mu", "base", "Reset to Base (Current Conflict)" },
+      { "mc", "locate", "Locate Current Conflict" },
+      { "]c", "next", "Next Change" },
+      { "[c", "prev", "Previous Change" },
       { "<C-d>", "next", "Next Change" },
       { "<C-f>", "prev", "Previous Change" },
     }
@@ -407,6 +585,7 @@ function M.refresh(tabpage, redraw_tree, cursor_only)
   end
   lib.end_keymap_scope(tabpage, "user-close")
   M.bind_merge_keys(tabpage)
+  panel_ui.refresh(tabpage, session)
   local explorer = session.panel and session.panel.name == "explorer" and lib.get_panel_view(tabpage)
   if not explorer or not explorer.winid or not vim.api.nvim_win_is_valid(explorer.winid) then return end
   for win in pairs(explorer_bars) do
@@ -415,11 +594,13 @@ function M.refresh(tabpage, redraw_tree, cursor_only)
   local info = review_tabs[tabpage]
   local label
   if data.base_revision then
-    label = info and info.base and info.base.name or tostring(data.base_revision):sub(1, 12)
+    label = info and info.base and info.base.name or tostring(data.base_revision):sub(1, 8)
   else
-    label = session.merge and "Merge / Compare with Branch" or "Local Changes / Compare with Branch"
+    label = session.merge and "Merge" or "Local"
   end
-  local bar = "%#TabLineSel#%1@v:lua." .. click_name .. "@ Base: " .. label:gsub("%%", "%%%%") .. " ▾ %T%*"
+  local bar = "%#UserDiffTool#%1@v:lua." .. click_name .. "@ Base  %#UserDiffRef#%<"
+    .. label:gsub("%%", "%%%%") .. " ▾ %T%#UserDiffTitle#%="
+  if not explorer_bars[explorer.winid] then panel_ui.style_tree(explorer.winid) end
   local state = explorer_bars[explorer.winid] or { previous = vim.wo[explorer.winid].winbar }
   state.owned, state.tabpage = bar, tabpage
   explorer_bars[explorer.winid] = state
@@ -429,10 +610,21 @@ function M.refresh(tabpage, redraw_tree, cursor_only)
   end
 end
 
+-- A single file selection can fire BufEnter, BufWinEnter and FileType together.
+local pending_refresh = {}
 local function schedule_refresh(tabpage, redraw_tree, attempt, cursor_only)
+  local queued = pending_refresh[tabpage]
+  if queued then
+    queued.tree = queued.tree or redraw_tree
+    queued.cursor = queued.cursor and cursor_only
+    return
+  end
+  queued = { tree = redraw_tree, cursor = cursor_only }
+  pending_refresh[tabpage] = queued
   vim.schedule(function()
+    pending_refresh[tabpage] = nil
     if not vim.api.nvim_tabpage_is_valid(tabpage) then return end
-    M.refresh(tabpage, redraw_tree, cursor_only)
+    M.refresh(tabpage, queued.tree, queued.cursor)
     local session = session_for(tabpage)
     if session and session.merge and not session.conflict_blocks and (attempt or 0) < 20 then
       vim.defer_fn(function() schedule_refresh(tabpage, false, (attempt or 0) + 1) end, 50)
@@ -449,13 +641,16 @@ local function group_formatter(ctx)
     unstaged = data and data.base_revision and "Changes" or "Local Changes",
   }
   local translated = vim.tbl_extend("force", ctx, { label = labels[ctx.name] or ctx.label })
-  return require("codediff.ui.explorer.formatters").group(translated)
+  return panel_ui.group(translated)
 end
 
 function M.options()
   return {
+    history = { height = layout.bottom() },
     diff = {
       layout = "side-by-side",
+      filler_text = "·   ",
+      highlight_added_deleted_files = true,
       compact = false,
       cycle_next_hunk = false,
       cycle_next_file = false,
@@ -466,7 +661,8 @@ function M.options()
     },
     explorer = {
       position = "left",
-      width = 50,
+      width = layout.sidebar(),
+      indent_markers = false,
       view_mode = "tree",
       flatten_dirs = true,
       untracked = "all",
@@ -475,7 +671,7 @@ function M.options()
       focus_on_select = true,
       auto_open_on_cursor = false,
       visible_groups = { conflicts = true, unstaged = true, staged = true },
-      formatters = { group = group_formatter },
+      formatters = { group = group_formatter, folder = panel_ui.folder, file = panel_ui.file },
     },
     keymaps = {
       view = {
@@ -513,6 +709,7 @@ function M.options()
 end
 
 function M.setup()
+  require("user.git_reset").setup_merge_seed_tracking()
   local group = vim.api.nvim_create_augroup("UserCodeDiffReview", { clear = true })
   vim.api.nvim_create_autocmd("User", {
     group = group,
@@ -544,8 +741,11 @@ function M.setup()
     callback = function(event)
       local tabpage = event.data and event.data.tabpage
       if tabpage then
-        review_tabs[tabpage], merge_key_states[tabpage] = nil, nil
+        local session = session_for(tabpage)
+        if session then keep_explorer(tabpage, session) end
+        review_tabs[tabpage], merge_key_states[tabpage], review_views[tabpage] = nil, nil, nil
         refresh_contexts[tabpage] = nil
+        panel_ui.close(tabpage)
         if pending_reviews[1] and pending_reviews[1].old_tab == tabpage then pending_reviews[1] = nil end
         for win, state in pairs(explorer_bars) do
           if state.tabpage == tabpage then restore_bar(win) end
@@ -558,10 +758,37 @@ function M.setup()
     pattern = "CodeDiffFileSelect",
     callback = function(event)
       local tabpage = event.data and event.data.tabpage
-      if tabpage then schedule_refresh(tabpage, true) end
+      if not tabpage then return end
+      schedule_refresh(tabpage, true)
+      local snapshot = review_views[tabpage]
+      local session = session_for(tabpage)
+      local data = session and session.panel and session.panel.data
+      -- CodeDiff skips reloading the already selected file. Restore its displayed buffers if navigation replaced them.
+      if snapshot and snapshot.detached and data and snapshot.selection
+          and vim.deep_equal(snapshot.selection, data.current_selection) and same_panes(snapshot, session) then
+        for win, pane in pairs(snapshot.panes) do
+          if vim.api.nvim_win_get_buf(win) ~= pane.buf and vim.api.nvim_buf_is_valid(pane.buf) then
+            pcall(vim.api.nvim_win_set_buf, win, pane.buf)
+          end
+        end
+        vim.schedule(function() restore_review_views(tabpage, snapshot) end)
+      end
     end,
   })
-  vim.api.nvim_create_autocmd({ "TabEnter", "BufWinEnter", "WinEnter", "CursorMoved" }, {
+  vim.api.nvim_create_autocmd("BufLeave", {
+    group = group,
+    callback = function()
+      local tabpage = vim.api.nvim_get_current_tabpage()
+      save_review_views(tabpage, session_for(tabpage), vim.api.nvim_get_current_win())
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter" }, {
+    group = group,
+    callback = function()
+      sync_review_views(vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_win())
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "TabEnter", "BufWinEnter", "BufEnter", "FileType", "WinEnter", "CursorMoved" }, {
     group = group,
     callback = function(event)
       local tabpage = vim.api.nvim_get_current_tabpage()
@@ -578,6 +805,7 @@ function M.setup()
     vim.api.nvim_set_current_win(mouse.winid)
     M.pick_base()
   end
+  panel_ui.setup(group)
   require("codediff").setup(M.options())
   require("user.codediff_merge_controls").setup()
   -- 支持当前 Neovim 会话刷新配置，不依赖将来的 CodeDiffOpen 事件。

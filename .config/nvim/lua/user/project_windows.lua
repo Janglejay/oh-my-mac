@@ -1,10 +1,11 @@
--- Neovide runs one Neovim server per native window. Only live UI servers are switchable.
+-- Each native project tab has its own Neovim server. Only live UIs are switchable.
 local M = {}
 local uv = vim.uv
 local directory = vim.fn.stdpath("state") .. "/project-windows"
 local recent_file = directory .. "/recent.json"
 local windows = directory .. "/open"
 local record = windows .. "/" .. uv.os_getpid() .. ".json"
+local terminals = directory .. "/terminals"
 
 local function read(path)
   local ok, data = pcall(function()
@@ -32,11 +33,28 @@ function M.remember(root, file)
   return write(recent_file, { root = root, file = file })
 end
 
-local function neovide_ui()
+local function attached_ui(name)
   for _, ui in ipairs(vim.api.nvim_list_uis()) do
     local client = vim.api.nvim_get_chan_info(ui.chan).client
-    if client and client.name == "neovide" then return ui.chan end
+    if client and client.name == name then return ui.chan end
   end
+end
+
+local function neovide_ui()
+  return attached_ui("neovide")
+end
+
+-- Each open window owns its record. A background BufEnter must not move it
+-- ahead of the last window the user actually visited.
+local function record_focus()
+  write(record, { root = M.root, pid = uv.os_getpid(), socket = vim.v.servername, focused_at = uv.hrtime() })
+  M.remember(M.root, M.file)
+end
+
+function M.focused()
+  if not M.root or not M.ui or neovide_ui() ~= M.ui or vim.v.servername == "" then return end
+  local recent = M.recent()
+  if not recent or recent.root ~= M.root then record_focus() end
 end
 
 function M.register(root, file)
@@ -44,10 +62,12 @@ function M.register(root, file)
   if not ui or vim.v.servername == "" then return end
   local first = not M.ui
   M.root, M.ui = root, ui
+  if first and vim.o.titlestring == "%F" then
+    vim.o.titlestring = vim.fs.basename(root):gsub("%%", "%%%%") .. " — %t"
+  end
   if file then M.file = file end
   if first or not uv.fs_stat(record) then
-    write(record, { root = root, pid = uv.os_getpid(), socket = vim.v.servername })
-    M.remember(root, M.file)
+    record_focus()
   else
     local recent = M.recent()
     if file and recent and recent.root == root and recent.file ~= file then M.remember(root, file) end
@@ -60,12 +80,12 @@ function M.unregister(channel)
   uv.fs_unlink(record)
 end
 
-function M.open()
+local function live_records(path)
   local result = {}
-  if not uv.fs_stat(windows) then return result end
-  for name, kind in vim.fs.dir(windows) do
+  if not uv.fs_stat(path) then return result end
+  for name, kind in vim.fs.dir(path) do
     if kind == "file" and name:match("^%d+%.json$") then
-      local item = read(windows .. "/" .. name)
+      local item = read(path .. "/" .. name)
       local socket = item and type(item.socket) == "string" and uv.fs_stat(item.socket)
       if socket and socket.type == "socket" and type(item.root) == "string"
           and item.pid == tonumber(name:match("^%d+")) and uv.kill(item.pid, 0) == 0 then
@@ -80,6 +100,54 @@ function M.open()
   return result
 end
 
+function M.open()
+  return live_records(windows)
+end
+
+-- Keep TUI directory hints separate from Neovide's launch and focus targets.
+function M.terminals()
+  return live_records(terminals)
+end
+
+function M.track_terminal(group, current_root)
+  local pid = uv.os_getpid()
+  local path = terminals .. "/" .. pid .. ".json"
+  local channel, last, queued, focused
+  local function clear()
+    if channel then uv.fs_unlink(path) end
+    channel, last, focused = nil, nil, nil
+  end
+  local function update(event)
+    if event and event.event == "BufEnter" and vim.bo[event.buf].buftype ~= "" then return end
+    channel = channel or attached_ui("nvim-tui")
+    if not channel or vim.v.servername == "" then return end
+    if event and event.event == "FocusGained" then focused = true end
+    if queued then return end
+    queued = true
+    vim.schedule(function()
+      queued = nil
+      if not channel then return end
+      local root = current_root()
+      if last == root and not focused then return end
+      focused = nil
+      if not root then
+        if last then uv.fs_unlink(path) end
+        last = nil
+        return
+      end
+      local item = { root = root, pid = pid, socket = vim.v.servername, focused_at = uv.hrtime() }
+      if write(path, item) then last = root end
+    end)
+  end
+  vim.api.nvim_create_autocmd({ "VimEnter", "UIEnter", "TabEnter", "BufEnter", "DirChanged", "FocusGained" },
+    { group = group, callback = update })
+  vim.api.nvim_create_autocmd("UILeave", { group = group, callback = function()
+    if vim.v.event.chan == channel then clear() end
+  end })
+  vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = clear })
+  if vim.v.vim_did_enter == 1 then update() end
+end
+
 function M.find(root, pid)
   for _, item in ipairs(M.open()) do
     if item.root == root and (not pid or item.pid == pid) then return item end
@@ -90,6 +158,7 @@ function M.receive(request)
   if not M.root or M.root ~= request.root or not neovide_ui()
       or vim.fn.exists(":NeovideFocus") ~= 2 then return 0 end
   vim.cmd.NeovideFocus()
+  M.focused()
   local files = request.files or {}
   if #files > 0 then
     if vim.bo.buftype ~= "" or vim.wo.diff then
@@ -122,10 +191,10 @@ function M.focus(item, files, remember)
   return ok and result.code == 0 and vim.trim(result.stdout or "") == "1", ok and vim.trim(result.stderr or "") or result
 end
 
--- Serialize starts of the same project until its UI registers. The owner is the
+-- Serialize launches sharing a key until the UI registers. The owner is the
 -- launcher process, so an interrupted launcher does not leave a permanent lock.
-function M.with_launch_lock(root, fn)
-  local path = directory .. "/launch-" .. vim.fn.sha256(root)
+function M.with_launch_lock(key, fn)
+  local path = directory .. "/launch-" .. vim.fn.sha256(key)
   vim.fn.mkdir(directory, "p", 448)
   local acquired, err, code
   local started = uv.hrtime()

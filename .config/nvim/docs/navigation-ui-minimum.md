@@ -37,6 +37,14 @@ Snacks使用固定公开发行包commit `e6fd58c82f2f3fcddd3fe81703d47d6d48fc7b9
 
 `user/snacks.lua`集中维护工具界面；`plugins/search.lua`只保留Aerial/Saga。公共LSP的请求取消、30秒gd超时、窗口/光标/changedtick过期检查、位置编码和保存前格式化保护均保留。
 
+## 紧凑编辑界面
+
+项目树标题和文件标签共用一行，按 `/` 展开搜索。项目树跟随当前文件，修改用蓝色标记，未跟踪文件用绿色标记。长文件名按显示宽度省略中段，打开文件时仍使用完整路径。
+
+普通代码窗口显示静态缩进线，长行折回后保持缩进。Diff、终端和浮窗不显示这些缩进线。状态栏只在存在问题时显示诊断计数。窄屏会收起次要信息，为构建状态和重试提示留出位置。
+
+`lua/user/editor_palette.lua` 维护界面配色，`lua/user/panel_layout.lua` 维护尺寸和文本缩略。用 `nvim --headless -i NONE -n '+luafile scripts/test-editor-panels.lua'` 验证项目树、状态栏和终端。
+
 ## Which-key精简
 
 主菜单保留搜索、文件操作、Git、Java、HTTP、Problems及主要重构入口。主提示不再列出原生g/z/窗口/动作词表。重复的`,P`、`,S*`和次要`,l*`快捷键仍存在，只隐藏重复提示；失效的LSP Info说明不再显示。

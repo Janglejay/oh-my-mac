@@ -1,122 +1,105 @@
 local status_ok, lualine = pcall(require, "lualine")
-if not status_ok then
-	return
+if not status_ok then return end
+
+local ui = require("user.editor_palette")
+local panels = require("user.panel_layout")
+local theme = {}
+for name, color in pairs({
+  normal = ui.blue, insert = ui.green, visual = ui.violet, command = ui.amber,
+  replace = ui.red, terminal = ui.green, inactive = ui.muted,
+}) do
+  theme[name] = {
+    a = { fg = color, bg = ui.bar, gui = "bold" },
+    b = { fg = ui.text, bg = ui.bar },
+    c = { fg = ui.muted, bg = ui.bar },
+  }
 end
 
-local hide_in_width = function()
-	return vim.fn.winwidth(0) > 80
+local lathe_state = "none"
+local function hide_in_width()
+  return vim.fn.winwidth(0) > 80 and (lathe_state == "none" or vim.o.columns >= 125)
 end
 
 local diagnostics = {
-	"diagnostics",
-	sources = { "nvim_diagnostic" },
-	sections = { "error", "warn" },
-	symbols = { error = " ", warn = " " },
-	colored = false,
-	update_in_insert = false,
-	always_visible = true,
+  "diagnostics",
+  sources = { "nvim_diagnostic" },
+  sections = { "error", "warn" },
+  symbols = { error = " ", warn = " " },
+  colored = true,
+  update_in_insert = false,
+  always_visible = false,
 }
 
 local diff = {
-	"diff",
-	colored = false,
-	symbols = { added = " ", modified = " ", removed = " " }, -- changes diff symbols
-  cond = hide_in_width
-}
-
-local mode = {
-	"mode",
-	fmt = function(str)
-		return "-- " .. str .. " --"
-	end,
-}
-
-local filetype = {
-	"filetype",
-	icons_enabled = false,
-	icon = nil,
+  "diff",
+  colored = true,
+  diff_color = { added = { fg = ui.green }, modified = { fg = ui.blue }, removed = { fg = ui.red } },
+  symbols = { added = "+", modified = "~", removed = "-" },
+  cond = hide_in_width,
 }
 
 local branch = {
-	"branch",
-	icons_enabled = true,
-	icon = "",
+  "branch",
+  icon = "",
+  fmt = function(text)
+    -- Lualine escapes percent signs before calling fmt. Trim the plain text.
+    local name = text:gsub("%%%%", "%%")
+    local limit = math.max(10, math.min(40, math.floor(vim.o.columns / 4)))
+    name = panels.abbreviate(name, limit, math.max(4, limit - 9))
+    return (name:gsub("%%", "%%%%"))
+  end,
 }
-
-local location = {
-	"location",
-	padding = 0,
-}
-
--- cool function for progress
-local progress = function()
-	local current_line = vim.fn.line(".")
-	local total_lines = vim.fn.line("$")
-	local chars = { "__", "▁▁", "▂▂", "▃▃", "▄▄", "▅▅", "▆▆", "▇▇", "██" }
-	local line_ratio = current_line / total_lines
-	local index = math.ceil(line_ratio * #chars)
-	return chars[index]
-end
-
-local spaces = function()
-	return "spaces: " .. vim.api.nvim_buf_get_option(0, "shiftwidth")
-end
 
 -- Lathe 由准备任务直接触发 redrawstatus；LSP 连入/退出时补充刷新。
 vim.api.nvim_create_autocmd({ "LspAttach", "LspDetach" }, {
   group = vim.api.nvim_create_augroup("UserLatheStatusline", { clear = true }),
   callback = function() vim.schedule(function() pcall(vim.cmd, "redrawstatus") end) end,
 })
-local function current_java_status()
-  return require("user.lathe_live").status()
-end
-
 local lathe_colors = {
-  ready = "#a6e3a1",
-  warning = "#f9e2af",
-  error = "#f38ba8",
-  busy = "#89b4fa",
-  none = "#a6adc8",
+  ready = ui.green, warning = ui.amber, error = ui.red, busy = ui.blue, none = ui.muted,
 }
 
 local lsp_progress = {
   function()
-    local _, text = current_java_status()
-    -- 状态栏把百分号作为格式符，语言服务的原文必须在输出边界转义。
+    local state, text = require("user.lathe_live").status()
+    lathe_state = state
+    if state == "none" then return "" end
+    -- Keep both the status and the retry/log hint when the dependency is long.
+    local width = math.max(24, math.floor(vim.o.columns * 0.46) - 4)
+    text = panels.abbreviate(text, width, math.max(10, math.floor(width * 0.4)))
     return (text:gsub("%%", "%%%%"))
   end,
-  color = function()
-    local state = current_java_status()
-    return { fg = lathe_colors[state] or lathe_colors.none }
-  end,
+  color = function() return { fg = lathe_colors[lathe_state] or ui.muted } end,
 }
 
+local function editing()
+  return vim.bo.buftype == "" and vim.o.columns >= (lathe_state == "none" and 110 or 190)
+end
+
 lualine.setup({
-	options = {
-		icons_enabled = true,
-		theme = "auto",
-		component_separators = { left = "", right = "" },
-		section_separators = { left = "", right = "" },
-		disabled_filetypes = { "alpha", "dashboard", "snacks_picker_list", "snacks_layout_box", "aerial" },
-		always_divide_middle = true,
-	},
-	sections = {
-		lualine_a = { branch, diagnostics },
-		lualine_b = { mode },
-		lualine_c = { lsp_progress },
-		-- lualine_x = { "encoding", "fileformat", "filetype" },
-		lualine_x = { diff, spaces, "encoding", filetype },
-		lualine_y = { location },
-		lualine_z = { progress },
-	},
-	inactive_sections = {
-		lualine_a = {},
-		lualine_b = {},
-		lualine_c = { "filename" },
-		lualine_x = { "location" },
-		lualine_y = {},
-		lualine_z = {},
-	},
-	tabline = {},
-	extensions = {},
+  options = {
+    icons_enabled = true,
+    theme = theme,
+    globalstatus = true,
+    component_separators = { left = "", right = "" },
+    section_separators = { left = "", right = "" },
+    disabled_filetypes = { "alpha", "dashboard", "snacks_picker_list", "snacks_layout_box", "aerial" },
+    always_divide_middle = true,
+  },
+  sections = {
+    lualine_a = { "mode" },
+    lualine_b = { branch, diagnostics },
+    lualine_c = { lsp_progress },
+    lualine_x = {
+      diff,
+      { function() return (vim.bo.expandtab and "Spaces " or "Tabs ") .. vim.fn.shiftwidth() end, cond = editing },
+      { "encoding", fmt = string.upper, cond = editing },
+      { "filetype", icons_enabled = false, cond = function() return vim.bo.buftype == "" end },
+    },
+    lualine_y = { "location" },
+    lualine_z = { { "progress", cond = hide_in_width } },
+  },
+  inactive_sections = { lualine_c = { "filename" }, lualine_x = { "location" } },
+  tabline = {},
+  extensions = {},
 })

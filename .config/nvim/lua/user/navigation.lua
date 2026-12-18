@@ -11,18 +11,20 @@ local test_dirs = {
   integrationtest = true, integrationtests = true, ["integration-test"] = true, ["integration-tests"] = true,
 }
 
+local function is_test_path(path)
+  for dir in path:gmatch("([^/]+)/") do
+    if test_dirs[dir:lower()] then return true end
+  end
+  return false
+end
+
 local function mark_path_scope(item, ctx)
   local path = Snacks.picker.util.path(item)
   item.scope = "source"
   if not path then return end
   local prefix = ctx:cwd() .. "/"
   if vim.startswith(path, prefix) then path = path:sub(#prefix + 1) end
-  for dir in path:gmatch("([^/]+)/") do
-    if test_dirs[dir:lower()] then
-      item.scope = "test"
-      return
-    end
-  end
+  if is_test_path(path) then item.scope = "test" end
 end
 
 local usage_order = {
@@ -121,6 +123,7 @@ local function project_files()
 end
 
 function M.root()
+  if vim.t.project_root then return vim.t.project_root end
   if vim.g.neovide then
     local root = require("user.project").root(0)
     if root then return root end
@@ -156,7 +159,10 @@ function M.references(skip_spring)
           title = "Find Java Usages · Test paths last", include_declaration = false,
           auto_confirm = false, jump = { reuse_win = false },
         })
-        if not extra or #extra == 0 then return Snacks.picker.lsp_references(opts) end
+        if not extra or #extra == 0 then
+          opts.finder = require("user.lathe_navigation_cache").references
+          return Snacks.picker.lsp_references(opts)
+        end
         opts.multi = { "lsp_references", {
           finder = function() return extra end,
           format = function(item) return { { item.text } } end,
@@ -242,55 +248,119 @@ local java_declarations = [[
   (annotation_type_element_declaration name: (identifier) @Method)
 ]]
 
+local function qualified_name(file)
+  return (("/" .. file):match("/src/[^/]+/java/(.+)%.java$")
+    or file:match("([^/]+)%.java$") or file):gsub("/", ".")
+end
+
+-- A symbol consists of a qualified filename followed by at most one identifier.
+-- Keep every file that can supply the prefix, and let rg find the remaining
+-- candidates whose identifier alone can supply the suffix.
+local function java_candidates(ctx, emit)
+  local cwd = ctx:cwd()
+  local function scan(args, callback)
+    vim.list_extend(args, { "--null", "-tjava", "--glob", "!**/target/**", "--glob", "!**/.git/**" })
+    require("snacks.picker.source.proc").proc(ctx:opts({
+      cmd = "rg", cwd = cwd, notify = false, sep = "\0", args = args,
+    }), ctx)(function(item) callback(item.text) end)
+  end
+  local term = ctx.filter.search
+  if term == "" then return scan({ "--files" }, emit) end
+  local split = math.floor(#term / 2)
+  local prefix, suffix = term:sub(1, split):lower(), term:sub(split + 1)
+  local seen = {}
+  scan({ "--files" }, function(file)
+    local name = qualified_name(file):lower()
+    local at = 0
+    for i = 1, #prefix do
+      at = name:find(prefix:sub(i, i), at + 1, true)
+      if not at then return end
+    end
+    seen[file] = true
+    emit(file)
+  end)
+  local pattern = table.concat(vim.split(suffix, ""), "[\\w$]*")
+  local args = { "-l", "--threads=4", "--line-buffered", "--regexp", pattern }
+  if term == term:lower() then args[#args + 1] = "-i" end
+  scan(args, function(file)
+    if not seen[file] then emit(file) end
+  end)
+end
+
+local symbol_cache, cache_root = {}, nil
+local cached_files = 0
+local function declarations(path, query)
+  local stat = vim.uv.fs_stat(path)
+  if not stat then return {} end
+  local cached = symbol_cache[path]
+  if cached and cached.ino == stat.ino and cached.size == stat.size
+      and cached.sec == stat.ctime.sec and cached.nsec == stat.ctime.nsec then
+    return cached.symbols
+  end
+  local handle = io.open(path, "rb")
+  if not handle then return {} end
+  local source = handle:read("*a")
+  handle:close()
+  if not source then return {} end
+  local tree = vim.treesitter.get_string_parser(source, "java"):parse()[1]
+  if not tree then return {} end
+  local symbols = {}
+  for capture, node in query:iter_captures(tree:root(), source) do
+    local row, col = node:start()
+    symbols[#symbols + 1] = { query.captures[capture], vim.treesitter.get_node_text(node, source), row + 1, col }
+  end
+  if not cached then
+    if cached_files >= 12000 then symbol_cache, cached_files = {}, 0 end
+    cached_files = cached_files + 1
+  end
+  symbol_cache[path] = { ino = stat.ino, size = stat.size, sec = stat.ctime.sec, nsec = stat.ctime.nsec, symbols = symbols }
+  return symbols
+end
+
 local function java_symbols(query, ctx)
   local cwd = ctx:cwd()
-  local files = require("snacks.picker.source.proc").proc(ctx:opts({
-    cmd = "rg", cwd = cwd, notify = false, sep = "\0",
-    args = { "--files", "--null", "-tjava", "--glob", "!**/target/**", "--glob", "!**/.git/**" },
-  }), ctx)
-
+  if cwd ~= cache_root then symbol_cache, cache_root, cached_files = {}, cwd, 0 end
   return function(add)
     local yield = require("snacks.picker.util.async").yielder()
     local parsed = 0
-    files(function(item)
-      local file = item.text
+    java_candidates(ctx, function(file)
+      if ctx.filter.exclude_test_paths and is_test_path(file) then return end
       local path = vim.fs.joinpath(cwd, file)
-      local handle = io.open(path, "rb")
-      if not handle then return end
-      local source = handle:read("*a")
-      handle:close()
-      if not source then return end
-
-      local parser = vim.treesitter.get_string_parser(source, "java")
-      local tree = parser:parse()[1]
-      if tree then
-        local qualified = (("/" .. file):match("/src/[^/]+/java/(.+)%.java$")
-          or file:match("([^/]+)%.java$") or file):gsub("/", ".")
-        for capture, node in query:iter_captures(tree:root(), source) do
-          local kind = query.captures[capture]
-          local name = vim.treesitter.get_node_text(node, source)
-          local row, col = node:start()
-          local symbol = qualified
-          if kind == "Method" then
-            symbol = qualified .. "." .. name .. "()"
-          elseif qualified:match("[^.]+$") ~= name then
-            symbol = qualified .. "." .. name
-          end
-          add({
-            file = path,
-            pos = { row + 1, col },
-            text = symbol,
-            display = string.format("%-36s %-9s ./%s:%d", name, kind, file, row + 1),
-          })
+      local qualified = qualified_name(file)
+      for _, entry in ipairs(declarations(path, query)) do
+        local kind, name, row, col = unpack(entry)
+        local symbol = qualified
+        if kind == "Method" then
+          symbol = qualified .. "." .. name .. "()"
+        elseif qualified:match("[^.]+$") ~= name then
+          symbol = qualified .. "." .. name
         end
+        add({
+          file = path, pos = { row, col }, text = symbol,
+          display = string.format("%-36s %-9s ./%s:%d", name, kind, file, row),
+        })
       end
-      -- Snacks pauses automatic GC during finding. Release temporary parse
-      -- trees in small batches so a large project cannot retain them all.
       parsed = parsed + 1
       if parsed % 32 == 0 then collectgarbage("step", 256) end
       yield()
     end)
   end
+end
+
+local function symbol_filter(picker, filter)
+  local term, removed = (filter.pattern .. " "):gsub("^scope:!test%s+", "")
+  term = vim.trim(term)
+  filter.exclude_test_paths = removed > 0 and not term:find("|", 1, true)
+  -- Keep Snacks' full matcher for short, compound and operator queries.
+  local previous = picker.finder.filter
+  local prefix = previous and previous.search
+  if prefix and prefix ~= "" and term:match("^[%w_]+$") and vim.startswith(term, prefix)
+      and (not picker.finder:running() or #term - #prefix < 6) then
+    filter.search = prefix
+  else
+    filter.search = #term >= 12 and #term <= 100 and term:match("^[%w_]+$") or ""
+  end
+  return previous and previous.exclude_test_paths ~= filter.exclude_test_paths
 end
 
 function M.project_symbols()
@@ -309,7 +379,8 @@ function M.project_symbols()
   end
   return Snacks.picker({
     title = "Search Everywhere — Classes / Methods" .. search_title_hint,
-    pattern = default_scope, transform = mark_path_scope,
+    show_delay = 0, show_empty = true,
+    pattern = default_scope, transform = mark_path_scope, filter = { transform = symbol_filter },
     cwd = M.root(), preview = "file",
     finder = function(_, ctx) return java_symbols(query, ctx) end,
     format = function(item) return { { item.display } } end,
@@ -317,14 +388,88 @@ function M.project_symbols()
   })
 end
 
+-- Reuse a completed, short-lived literal result set only while extending an
+-- identifier in this picker. Regex, changed scope and incomplete lines go to rg.
+local function literal_grep(opts, ctx)
+  local term, picker = ctx.filter.search, ctx.picker
+  local previous = picker.literal_results
+  picker.refined_term = nil
+  local eligible = opts.regex == false and #term >= 5 and term:match("^[%w_]+$") and term:find("%u")
+    and not (opts.hidden or opts.ignored or opts.follow or opts.dirs or opts.ft or opts.glob)
+  if eligible and previous and previous.cwd == ctx:cwd() and #term > #previous.term
+      and vim.startswith(term, previous.term) and vim.uv.hrtime() - previous.time < 2e9 then
+    local results = {}
+    for _, item in ipairs(previous.items) do
+      local from = item.line:find(term, 1, true)
+      if from then
+        local positions, at = {}, from
+        while at do
+          for i = at, at + #term - 1 do positions[#positions + 1] = i end
+          at = item.line:find(term, at + #term, true)
+        end
+        local row = item.pos[1]
+        results[#results + 1] = {
+          cwd = item.cwd, file = item.file, line = item.line, positions = positions,
+          text = ("%s:%d:%d:%s"):format(item.file, row, from, item.line),
+          pos = { row, from - 1 }, end_pos = { row, from + #term - 1 },
+        }
+      end
+    end
+    -- Reconcile external edits and new files once typing stops.
+    picker.refined_term = term
+    vim.defer_fn(function()
+      if picker.closed or picker.refined_term ~= term or picker.input.filter.search ~= term then return end
+      picker.literal_results = nil
+      picker:find()
+    end, 350)
+    return results
+  end
+  picker.literal_results = nil
+  local grep = require("snacks.picker.source.grep").grep(opts, ctx)
+  if not eligible then return grep end
+  return function(add)
+    local items = {}
+    grep(function(item)
+      if items then
+        Snacks.picker.util.resolve(item)
+        if #items >= 512 or #item.line >= 500 or not item.line:find(term, 1, true) then
+          items = nil
+        else
+          items[#items + 1] = item
+        end
+      end
+      add(item)
+    end)
+    if items and #items > 0 and not ctx.async:aborted() then
+      picker.literal_results = { items = items, cwd = ctx:cwd(), term = term, time = vim.uv.hrtime() }
+    end
+  end
+end
+
 function M.setup()
   local function map(key, fn, desc) vim.keymap.set("n", key, fn, { silent = true, desc = desc }) end
   map("<Leader>f", M.project_symbols, "Search Everywhere")
-  map("<Leader>F", function() Snacks.picker.grep({ cwd = M.root() }) end, "Find in Files")
+  map("<Leader>F", function()
+    local function title(regex)
+      return ("Find in Files · [%s] Regex (Ctrl+R)"):format(regex and "x" or " ")
+    end
+    return Snacks.picker.grep({
+      cwd = M.root(), regex = false, title = title(false), finder = literal_grep,
+      args = { "--threads=4", "--line-buffered" },
+      toggles = { regex = { enabled = false } },
+      win = { input = { keys = { ["<c-r>"] = { "toggle_regex", mode = { "i", "n" } } } } },
+      filter = { transform = function(picker) picker.title = title(picker.opts.regex) end },
+    })
+  end, "Find in Files")
   map("<Leader>e", function() Snacks.picker.recent({ filter = { cwd = true } }) end, "Recent Files")
   map("<Leader>b", function() Snacks.picker.buffers() end, "Switch Editor")
   map("<Leader>p", function() Snacks.explorer.reveal() end, "Select In Project")
   map("gr", M.references, "Find Usages")
+  -- Avoid the gr{a,i,n,r,t,x} prefix timeout without shadowing those keys.
+  vim.keymap.set("n", "<Leader>gr", function()
+    local handler = vim.fn.maparg("gr", "n", false, true).callback
+    return (handler or M.references)()
+  end, { silent = true, nowait = true, desc = "Find Usages" })
   map("gi", M.implementations, "Go to Implementation")
   map("qi", M.implementations, "Quick Implementations")
   map("gR", "<cmd>Lspsaga incoming_calls<CR>", "Call Hierarchy")
@@ -332,7 +477,8 @@ function M.setup()
   map("<Leader>gb", function() Snacks.picker.git_branches() end, "Branches (Checkout)")
   map("<Leader>ld", function() Snacks.picker.diagnostics_buffer() end, "File Problems")
   map("<Leader>lw", function() Snacks.picker.diagnostics() end, "Project Problems")
-  map("<Leader>ls", function() Snacks.picker.lsp_symbols() end, "File Structure")
+  map("<Leader>lo", function() Snacks.picker.lsp_symbols() end, "File Structure")
+  map("<Leader>ls", function() return require("user.lathe_live").health() end, "Lathe Health")
   map("<Leader>lS", function() Snacks.picker.lsp_workspace_symbols() end, "Project Symbols")
   -- Existing secondary aliases remain available, hidden from the main Which-key menu.
   local aliases = { Sb = "git_branches", Sc = "colorschemes", Sh = "help", SM = "man", Sr = "recent",

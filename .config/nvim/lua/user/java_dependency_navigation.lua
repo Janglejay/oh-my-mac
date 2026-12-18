@@ -301,8 +301,10 @@ local function open_java(jdk, jar, class, member, signature, anchor, done, fallb
   end
   local function decompile()
     if vim.fn.filereadable(cfr) == 1 then
-      run({ jdk .. "/bin/java", "-Xmx256m", "-jar", cfr, name, "--extraclasspath", jar, "--silent", "true" },
-        "Decompiled Java", fallback)
+      run({
+        jdk .. "/bin/java", "-Xmx256m", "-Dfile.encoding=UTF-8", "-jar", cfr, name,
+        "--extraclasspath", jar, "--silent", "true", "--hideutf", "false",
+      }, "Decompiled Java", fallback)
     else
       fallback()
     end

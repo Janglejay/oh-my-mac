@@ -24,7 +24,10 @@ local function set_transparent_background()
   }
 
   for _, group in ipairs(groups) do
-    vim.api.nvim_set_hl(0, group, { bg = "none" })
+    -- Preserve the foreground and font style when removing a terminal background.
+    local hl = vim.api.nvim_get_hl(0, { name = group, link = false })
+    hl.bg, hl.ctermbg = nil, nil
+    vim.api.nvim_set_hl(0, group, hl)
   end
 end
 

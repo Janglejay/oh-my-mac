@@ -69,7 +69,8 @@ function M.setup()
     end,
   })
   api.nvim_create_autocmd({ "InsertLeave", "FocusLost" }, {
-    group = group,
+    -- The write must emit BufWritePost so the next edit compares against its new disk stamp.
+    group = group, nested = true,
     callback = function() M.flush() end,
   })
   api.nvim_create_autocmd("BufWipeout", {

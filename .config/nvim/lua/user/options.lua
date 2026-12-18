@@ -2,7 +2,7 @@ local options = {
   backup = false, -- creates a backup file
   autoread = true, -- 外部程序（如 mtcc/Claude Code）修改文件后自动重载
   clipboard = "unnamedplus", -- allows neovim to access the system clipboard
-  cmdheight = 2, -- more space in the neovim command line for displaying messages
+  cmdheight = 1, -- keep a dedicated command row
   completeopt = { "menuone", "noselect" }, -- mostly just for cmp
   conceallevel = 0, -- so that `` is visible in markdown files
   fileencoding = "utf-8", -- the encoding written to a file
@@ -32,10 +32,10 @@ local options = {
   cursorline = true, -- highlight the current line
   number = true, -- set numbered lines
   relativenumber = false, -- set relative numbered lines
-  numberwidth = 4, -- set number column width to 2 {default 4}
+  numberwidth = 3, -- grows with the number of digits
   signcolumn = "yes", -- always show the sign column, otherwise it would shift the text each time
-  -- wrap = false,                            -- display lines as one long line
-  wrap = true, -- display lines as one long line
+  wrap = true,
+  breakindent = true, -- align soft wraps with their source line
   scrolloff = 8, -- is one of my fav
   sidescrolloff = 8,
   guifont = vim.g.neovide and require("user.neovide").font or "monospace:h17", -- the font used in graphical neovim applications
@@ -47,6 +47,7 @@ local options = {
 }
 
 vim.opt.shortmess:append "c"
+vim.opt.fillchars:append({ eob = " " })
 
 for k, v in pairs(options) do
   vim.opt[k] = v

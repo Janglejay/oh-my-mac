@@ -6,6 +6,7 @@ local native_name = "codediff.ui.conflict.gutter.statuscolumn"
 local native_expression = "%!v:lua.require'codediff.ui.conflict.gutter.statuscolumn'.render()"
 local click_name, hook_name = "UserCodeDiffMergeArrowClick", "UserCodeDiffMergeRenderHook"
 local apply_click_name, apply_click_handler = "UserCodeDiffApplyChangesClick", nil
+local locate_click_name = "UserCodeDiffLocateConflictClick"
 local windows, tabs, enabled, click_handler = {}, {}, false, nil
 
 local function valid(win)
@@ -93,6 +94,38 @@ local function input_position(session, block)
   end
 end
 
+local function align_panes(session, line_for_buffer)
+  local panes = {
+    { session.original_win, session.original_bufnr },
+    { session.result_win, session.result_bufnr },
+    { session.modified_win, session.modified_bufnr },
+  }
+  for _, pane in ipairs(panes) do vim.wo[pane[1]].scrollbind = false end
+  for _, pane in ipairs(panes) do
+    local win, buf = unpack(pane)
+    local line = line_for_buffer(buf)
+    if line then
+      vim.api.nvim_win_call(win, function()
+        vim.api.nvim_win_set_cursor(win, { math.max(1, math.min(line, vim.api.nvim_buf_line_count(buf))), 0 })
+        vim.cmd("normal! zz")
+      end)
+    end
+  end
+  for _, pane in ipairs(panes) do vim.wo[pane[1]].scrollbind = true end
+end
+
+local function align_conflict(session, block)
+  local tracking = require("codediff.ui.conflict.tracking")
+  align_panes(session, function(buf) return tracking.get_block_start_line(session, block, buf) end)
+end
+
+local function first_conflict(session)
+  for _, block in ipairs(session.conflict_blocks) do
+    if active(session, block) then return block end
+  end
+  return session.conflict_blocks[1]
+end
+
 -- A queued click must not overwrite a newer edit or switch to another block.
 local function apply(action, target)
   if not unchanged(target) then
@@ -120,10 +153,7 @@ local function apply(action, target)
   if ok then
     require("user.codediff_merge_presentation").record(session, block, action, before_seq)
     vim.api.nvim_set_current_win(session.result_win)
-    local first = require("codediff.ui.conflict.tracking").get_block_start_line(session, block, session.result_bufnr)
-    if first then
-      vim.api.nvim_win_set_cursor(session.result_win, { math.min(first, vim.api.nvim_buf_line_count(session.result_bufnr)), 0 })
-    end
+    if ready(session) then align_conflict(session, block) end
   end
   M.refresh(true)
   return ok
@@ -148,9 +178,9 @@ local function navigate_change(session, direction)
     diffs[buf], line_counts[buf] = result.changes or {}, #lines
   end
 
-  local function project(line)
+  local function project(buf, line)
     local offset = 0
-    for _, change in ipairs(diffs[current_buf]) do
+    for _, change in ipairs(diffs[buf]) do
       if line < change.original.start_line then break end
       if line <= change.original.start_line or line < change.original.end_line then
         return change.modified.start_line
@@ -160,18 +190,22 @@ local function navigate_change(session, direction)
     return line + offset
   end
 
-  local seen, positions = {}, {}
-  local function add(line)
+  local anchors, positions = {}, {}
+  local function add(line, anchor)
     if not line then return end
     line = math.max(1, math.min(line, math.max(1, line_counts[current_buf])))
-    if not seen[line] then seen[line] = true; positions[#positions + 1] = line end
+    if not anchors[line] then positions[#positions + 1] = line end
+    anchors[line] = anchor
   end
   for _, changes in pairs(diffs) do
-    for _, change in ipairs(changes) do add(project(change.original.start_line)) end
+    for _, change in ipairs(changes) do
+      local line = change.original.start_line
+      add(project(current_buf, line), { base_line = line })
+    end
   end
   local tracking = require("codediff.ui.conflict.tracking")
   for _, block in ipairs(session.conflict_blocks) do
-    add(tracking.get_block_start_line(session, block, current_buf))
+    add(tracking.get_block_start_line(session, block, current_buf), { block = block })
   end
   table.sort(positions)
   local current = vim.api.nvim_win_get_cursor(0)[1]
@@ -179,8 +213,12 @@ local function navigate_change(session, direction)
     local index = direction == "next" and step or #positions - step + 1
     local line = positions[index]
     if direction == "next" and line > current or direction == "prev" and line < current then
-      vim.api.nvim_win_set_cursor(0, { line, 0 })
-      vim.cmd("normal! zz")
+      local anchor = anchors[line]
+      if anchor.block then
+        align_conflict(session, anchor.block)
+      else
+        align_panes(session, function(buf) return project(buf, anchor.base_line) end)
+      end
       vim.api.nvim_echo({ { string.format("Change %d of %d", index, #positions), "None" } }, false, {})
       return true
     end
@@ -192,13 +230,22 @@ end
 M.navigate_change = navigate_change
 
 --- Apply to the actual cursor block, including Result; context never reuses an old selection.
---- @param action string ours|theirs|both|base|next|prev
+--- @param action string ours|theirs|both|base|next|prev|locate
 --- @return boolean
 function M.action(action)
   if not enabled then return false end
   local tab = vim.api.nvim_get_current_tabpage()
   local session = session_for(tab)
   if not ready(session) then return false end
+  if action == "locate" then
+    local selection = tabs[tab]
+    local tracked = selection and selection.session == session and index_of(session, selection.block)
+    local block = block_at_cursor(session, true) or (tracked and selection.block) or first_conflict(session)
+    if not block then return false end
+    align_conflict(session, block)
+    M.refresh()
+    return true
+  end
   if action == "next" or action == "prev" then
     local buf = vim.api.nvim_get_current_buf()
     if buf ~= session.original_bufnr and buf ~= session.modified_bufnr and buf ~= session.result_bufnr then return false end
@@ -305,9 +352,9 @@ local function restore(win)
   windows[win] = nil
 end
 
-local function clear_tab(tab)
+local function clear_tab(tab, keep_selection)
   for win, state in pairs(windows) do if state.tab == tab then restore(win) end end
-  tabs[tab] = nil
+  if not keep_selection then tabs[tab] = nil end
   local presentation = package.loaded["user.codediff_merge_presentation"]
   if presentation then presentation.clear(tab) end
   unhook()
@@ -413,15 +460,20 @@ function M.refresh(force)
   if not enabled then return end
   local tab = vim.api.nvim_get_current_tabpage()
   local session = session_for(tab)
-  if not ready(session) then clear_tab(tab); return end
+  if not ready(session) then clear_tab(tab, session and session.merge and session.result_bufnr); return end
   local visuals = require("user.codediff_merge_presentation").refresh(session)
   local native = install_hook()
   local selection = tabs[tab]
   if not selection or selection.session ~= session or selection.result ~= session.result_bufnr
       or selection.blocks ~= session.conflict_blocks then
+    local new_file = not selection or selection.session ~= session or selection.result ~= session.result_bufnr
     selection = { session = session, result = session.result_bufnr, blocks = session.conflict_blocks,
       undo_base = vim.api.nvim_buf_call(session.result_bufnr, function() return vim.fn.undotree().seq_cur end) }
     tabs[tab] = selection
+    if new_file then
+      selection.block = first_conflict(session)
+      if selection.block then align_conflict(session, selection.block) end
+    end
   end
   local block = block_at_cursor(session, true)
   if block then selection.block = block end
@@ -474,8 +526,9 @@ function M.refresh(force)
       end
       local status = current and current.label or (remaining > 0 and string.format("%d unresolved", remaining) or "Ready to Apply")
       local width = vim.api.nvim_win_get_width(win)
-      local title = width >= 65 and (" Result" .. label .. " | " .. status .. " | " .. remaining .. " unresolved")
-        or (width >= 40 and (" Result | " .. status) or (" " .. status))
+      local locate = label ~= "" and ("%@v:lua." .. locate_click_name .. "@ Conflict" .. label .. " %T|") or ""
+      local title = width >= 65 and (" Result |" .. locate .. " " .. status .. " | " .. remaining .. " unresolved")
+        or (width >= 40 and (" " .. locate .. " " .. status) or (locate ~= "" and locate or (" " .. status)))
       state.owned_bar = "%<" .. title .. "%=%@v:lua." .. apply_click_name .. "@ Apply Changes %T"
     end
     if vim.wo[win].winbar ~= state.owned_bar then vim.wo[win].winbar = state.owned_bar end
@@ -516,6 +569,7 @@ function M.teardown()
   pcall(vim.api.nvim_del_augroup_by_name, "UserCodeDiffMergeControls")
   if rawget(_G, click_name) == click_handler then _G[click_name] = nil end
   if rawget(_G, apply_click_name) == apply_click_handler then _G[apply_click_name] = nil end
+  _G[locate_click_name] = nil
   local presentation = package.loaded["user.codediff_merge_presentation"]
   if presentation then presentation.teardown() end
 end
@@ -558,6 +612,14 @@ function M.setup()
     require("user.codediff_merge_finish").finish(state.tab)
   end
   _G[apply_click_name] = apply_click_handler
+  _G[locate_click_name] = function(_, clicks, button)
+    if clicks ~= 1 or button ~= "l" then return end
+    local win = vim.fn.getmousepos().winid
+    local state = windows[win]
+    if not state or state.input or not valid(win) or vim.wo[win].winbar ~= state.owned_bar then return end
+    vim.api.nvim_set_current_win(win)
+    M.action("locate")
+  end
   vim.api.nvim_set_hl(0, "UserCodeDiffMergeArrow", { default = true, link = "DiagnosticOk" })
   local group = vim.api.nvim_create_augroup("UserCodeDiffMergeControls", { clear = true })
   vim.api.nvim_create_autocmd("User", {

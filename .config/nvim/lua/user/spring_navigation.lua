@@ -378,6 +378,20 @@ local function destination(model, symbols, discovered, here, profiles, go, expir
   return function() require("user.navigation").usage_items("Spring — Bean usages", refs) end
 end
 
+-- Reuse only syntax facts for the last origin. Resolve targets against the
+-- current project model, active profiles and other files on every request.
+local last_origin
+local function origin_data(buf, file, ft)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local hit = last_origin
+  if hit and hit.buf == buf and hit.file == file and hit.ft == ft and hit.tick == tick then
+    return hit.data
+  end
+  local data = (ft == "xml" and xml or source).read(file)
+  last_origin = data and { buf = buf, file = file, ft = ft, tick = tick, data = data }
+  return data
+end
+
 function M.run(go, fallback)
   local buf = vim.api.nvim_get_current_buf()
   local ft = vim.bo[buf].filetype
@@ -396,7 +410,7 @@ function M.run(go, fallback)
   local file = vim.api.nvim_buf_get_name(buf)
   if not vim.startswith(file, ctx.source .. "/") then return false end
   local pos, matches = origin(buf)
-  local data = (ft == "xml" and xml or source).read(file)
+  local data = origin_data(buf, file, ft)
   local at = data and source.at(data.facts, pos[1] - 1, pos[2])
   if not at then return false end
 

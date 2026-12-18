@@ -97,7 +97,9 @@ local function lsp_keymaps(bufnr)
     local navigation = require("user.navigation")
     cancel_goto(bufnr)
     goto_requests[bufnr] = request
-    vim.api.nvim_echo({ { "  gd: Looking up definition...", "Comment" } }, false, {})
+    local cache = require("user.lathe_navigation_cache")
+    local key, cached = cache.definition(bufnr, request.winid)
+    if not cached then vim.api.nvim_echo({ { "  gd: Looking up definition...", "Comment" } }, false, {}) end
     request.timer = vim.defer_fn(function()
       if goto_requests[bufnr] ~= request then return end
       cancel_goto(bufnr)
@@ -124,10 +126,7 @@ local function lsp_keymaps(bufnr)
     local function missing_definition()
       vim.notify("gd: No definition found for the symbol under the cursor", vim.log.levels.WARN)
     end
-    request.cancel = vim.lsp.buf_request_all(bufnr, method, function(client)
-      -- 按各客户端的位置编码生成参数，避免中文前缀导致列号偏移。
-      return vim.lsp.util.make_position_params(request.winid, client.offset_encoding)
-    end, function(results)
+    local function receive(results)
       vim.schedule(function()
         if goto_requests[bufnr] ~= request then return end
         if not still_here() then cancel_goto(bufnr); return end
@@ -184,6 +183,7 @@ local function lsp_keymaps(bufnr)
           missing_definition()
           return
         end
+        if not cached then cache.remember(key, results, defs) end
         cancel_goto(bufnr)
         local at_def = false
         local cur_uri = vim.uri_from_bufnr(bufnr)
@@ -206,7 +206,12 @@ local function lsp_keymaps(bufnr)
           navigation.definitions(defs, encodings)
         end
       end)
-    end)
+    end
+    if cached then return receive(cached) end
+    request.cancel = vim.lsp.buf_request_all(bufnr, method, function(client)
+      -- 按各客户端的位置编码生成参数，避免中文前缀导致列号偏移。
+      return vim.lsp.util.make_position_params(request.winid, client.offset_encoding)
+    end, receive)
   end
   vim.keymap.set("n", "gd", function()
     if require("user.mybatis_navigation").jump_from_java(smart_goto) then return end

@@ -27,7 +27,10 @@ return {
       vim.keymap.set("n", "<Leader>lR", function() live.refresh(0, true) end,
         { silent = true, desc = "Lathe: rebuild current Maven project" })
       vim.lsp.handlers["lathe/sync"] = function(_, _, ctx) live.model_changed(ctx.client_id) end
+      -- The plugin's exit handler can notify users, which requires the main loop.
+      local on_exit = vim.lsp.config.lathe.on_exit
       vim.lsp.config("lathe", {
+        on_exit = on_exit and vim.schedule_wrap(on_exit),
         handlers = {
           ["window/showMessageRequest"] = function(err, params, ctx, config)
             if params and params.message and params.message:find("Build files changed", 1, true) then

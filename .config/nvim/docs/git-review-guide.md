@@ -25,6 +25,8 @@ tar -xzf /tmp/codediff-v4.0.8.tar.gz --strip-components=1 -C "$HOME/.local/share
 | 入口 | 行为 |
 | --- | --- |
 | `,gd` | 打开 CodeDiff；存在 Git 未合并文件时进入冲突/工作区列表 |
+| `,gl` | 查看当前 Git 状态及本地未推送提交 |
+| `,ga` / `,gL` | Git blame 当前行/文件 |
 | `,gB` / `:CodeDiffBase` / 点击 Base | 选择本地分支或远端跟踪引用作为比较基准 |
 | Enter | 目录展开/折叠；文件打开单文件完整 Diff |
 | `Ctrl+d` / `Ctrl+f` | 当前文件下一/上一变更块，不自动滚入下一个文件 |
@@ -38,6 +40,18 @@ tar -xzf /tmp/codediff-v4.0.8.tar.gz --strip-components=1 -C "$HOME/.local/share
 普通分支审查比较所选引用的 **tip 到最终工作区**，不是 merge-base，也不只看未提交修改；包含已提交、暂存、未暂存、未跟踪以及新增/删除/重命名。Git 自身忽略的文件不强制纳入。默认基准 `origin/master`，可按仓库选择其他引用；选择仅在当前会话记忆，不 checkout、不自动 fetch。
 
 普通审查为 Changes 目录树；合并状态区分 Merge Conflicts、Staged Changes、Local Changes。目录只用 Enter 折叠，`h/l` 保留移动含义。
+
+`,gl` 在当前分支没有领先上游时使用 Git 状态视图，展示暂存、未暂存和未跟踪文件。若有本地未推送提交，则比较上游共同祖先与最终工作区。没有上游、缺少共同历史或有未解决冲突时使用 Git 状态视图。上游信息来自本地跟踪引用。
+
+## 紧凑审查面板
+
+审查树按窗口宽度的 22% 布局，限制在 20 到 44 列。目录旁显示文件数，空间不足时优先保留目录名。文件行保留右侧 Git 状态，过长的文件名会省略中间部分并保留常见扩展名。
+
+双栏标题左侧显示基准版本与文件名。点击 `←` / `→` 按已展开的文件顺序切换，计数按暂存区和工作区分别计算。右侧显示目标版本和变更块数，点击 `↑` / `↓` 在当前文件内跳转。窗口较窄时会隐藏部分控件，仍可从树中打开文件或按 `Ctrl+d` / `Ctrl+f` 跳转。
+
+修改文件 `M` 左右显示两个版本，蓝底标出修改行，更深的蓝色标出行内变化。新增 `A` 和未跟踪 `??` 文件左侧标明没有旧版本，右侧整篇标绿。删除文件 `D` 左侧整篇标红，右侧标明没有当前版本。三方合并保留独立的冲突状态与操作栏。
+
+从对比区按 `gd` 查看定义后，按 `Ctrl+O` 跳回，或在左侧树对同一文件按回车或双击恢复对比。右上角的数字是标签页，在普通模式按 `1gt`、`2gt` 直达第 1、2 页，`gt` / `gT` 切换下一页或上一页，`g<Tab>` 回到上次访问的标签页。左上角的文件用 `R` / `E` 切换。
 
 ## 合并操作
 
@@ -99,6 +113,7 @@ flowchart LR
 | --- | --- |
 | `lua/user/plugins/git.lua` | CodeDiff 目录 spec、原生历史与审查入口 |
 | `lua/user/codediff_review.lua` | 基准选择、会话键位、英文分组及关闭提示 |
+| `lua/user/codediff_panel.lua` | 审查树渲染、版本标题、导航按钮和普通双栏高亮 |
 | `lua/user/codediff_merge_controls.lua` | 块旁箭头、gutter、winbar、撤销边界与清理 |
 | `lua/user/codediff_merge_finish.lua` | 当前文件保存/暂存校验、错误处理、回审查 |
 | `lua/user/codediff_merge_presentation.lua` | 来源分类、受限操作记录、配色与装饰 |

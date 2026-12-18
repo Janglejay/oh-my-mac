@@ -1,5 +1,6 @@
 local M = {}
-local terminal_height = 20
+local panels = require("user.panel_layout")
+local terminal_height
 
 function M.terminal(cmd)
   local term = Snacks.terminal.get(cmd, { create = false })
@@ -10,7 +11,11 @@ function M.terminal(cmd)
     end
     return term:toggle()
   end
-  return Snacks.terminal(cmd, { win = { position = "bottom", height = terminal_height } })
+  local label = vim.v.count1 > 1 and ("Local " .. vim.v.count1) or "Local"
+  return Snacks.terminal(cmd, { win = {
+    position = "bottom", height = terminal_height or panels.bottom(),
+    wo = { winbar = "%#UserPanelHeading# Terminal  %#UserPanelLabel#" .. label .. "%=" },
+  } })
 end
 
 function M.explorer_toggle()
@@ -23,6 +28,9 @@ local function compact_explorer_finder(opts, ctx)
   if not opts.tree or not ctx.filter:is_empty() then return find end
 
   return function(emit)
+    -- A terminal split may queue several follow-file refreshes in one tick.
+    -- Cancelled finders can still start and would append rows to the newest one.
+    if ctx.async:aborted() then return end
     local items, only_child, merged = {}, {}, {}
     find(function(item)
       items[#items + 1] = item
@@ -62,22 +70,37 @@ end
 
 local function format_explorer_item(item, picker)
   local chunks = require("snacks.picker.format").file(item, picker)
+  local win = picker.list.win.win
+  local width = win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_width(win) or panels.sidebar()
+  local available = width - 1 -- list selection gutter
+  local has_badge = false
   for _, chunk in ipairs(chunks) do
     if chunk[2] == "SnacksPickerTree" then
-      local guides = { item.last and "└" or "├" }
-      local parent = item.parent
+      local depth, parent = 0, item.parent
       while parent and parent.parent do
-        guides[#guides + 1] = parent.last and " " or "│"
-        parent = parent.parent
+        depth, parent = depth + 1, parent.parent
       end
-      local indent = {}
-      for i = #guides, 1, -1 do
-        indent[#indent + 1] = guides[i]
+      local arrow = item.dir and (item.open and "▾ " or "▸ ") or "  "
+      local indent = math.min(2 * depth, depth + 2, math.floor(width / 5))
+      chunk[1] = string.rep(" ", indent) .. arrow
+    elseif item.dir and chunk.virtual and chunk[2] == "Directory" then
+      chunk[2] = "UserProjectIcon"
+    elseif chunk.field == "file" then
+      local name = item.compact_name or chunk[1]
+      local ext = not item.dir and name:match("(%.[%w_]+)$")
+      local tail = ext and math.max(#ext, math.floor(available / 2)) or nil
+      chunk[1] = panels.abbreviate(name, available, tail)
+      if item.dir and chunk[2] == "SnacksPickerDirectory" then
+        chunk[2] = item.parent and "UserProjectFolder" or "UserProjectRoot"
       end
-      chunk[1] = table.concat(indent)
-    elseif item.compact_name and chunk.field == "file" then
-      chunk[1] = item.compact_name
       break
+    end
+    if chunk.virt_text_pos == "right_align" then
+      if not has_badge then available = available - 1 end
+      has_badge = true
+      available = available - Snacks.picker.highlight.offset(chunk.virt_text, { char_idx = true })
+    elseif type(chunk[1]) == "string" then
+      available = available - vim.api.nvim_strwidth(chunk[1])
     end
   end
   return chunks
@@ -177,16 +200,35 @@ function M.setup()
   require("snacks").setup({
     picker = {
       enabled = true, ui_select = true,
-      layout = { preset = "default", layout = { width = 0.92, height = 0.85 } },
+      layout = { preset = "default", layout = { width = 0.86, height = 0.76 } },
       jump = { reuse_win = false },
       sources = {
         files = { hidden = true, exclude = { ".git", "target", "node_modules" } },
         explorer = {
           finder = compact_explorer_finder,
           format = format_explorer_item,
+          -- Snacks broadcasts DirChanged to every explorer, including trees in
+          -- other tabs. A tab-local directory belongs only to its own tree.
+          on_show = function(picker)
+            local set_cwd = picker.set_cwd
+            function picker:set_cwd(cwd)
+              if vim.v.event.scope == "tabpage" and not self:on_current_tab() then return end
+              return set_cwd(self, cwd)
+            end
+          end,
           hidden = true, ignored = true, exclude = { ".git", "node_modules", ".cache" },
           follow_file = true, git_status = true, git_untracked = true, diagnostics = true,
-          layout = { preset = "sidebar", preview = false, layout = { width = 48 } },
+          layout = function()
+            return {
+              preset = "sidebar", preview = false, hidden = { "input" },
+              layout = { width = panels.sidebar() },
+              config = function(config)
+                -- Bufferline supplies the Project header. / reveals a single search row.
+                local input = config.layout[1]
+                input.border, input.title = "none", nil
+              end,
+            }
+          end,
           actions = {
             toggle_current_directory = { action = toggle_explorer_directory, desc = "Toggle Directory Recursively" },
             toggle_all_directories = { action = toggle_explorer_tree, desc = "Toggle All Directories" },
@@ -204,6 +246,18 @@ function M.setup()
       },
     },
     explorer = { enabled = true },
+    indent = {
+      enabled = true,
+      animate = { enabled = false },
+      -- The bundled Snacks attaches a scope listener even for static guides.
+      scope = { enabled = false, filter = function() return false end },
+      filter = function(buf, win)
+        if vim.g.snacks_indent == false or vim.b[buf].snacks_indent == false or vim.bo[buf].buftype ~= "" then return false end
+        if vim.wo[win].diff or vim.api.nvim_win_get_config(win).relative ~= "" then return false end
+        local lib = package.loaded["codediff.ui.lifecycle"]
+        return not (lib and lib.get_session(vim.api.nvim_win_get_tabpage(win)))
+      end,
+    },
     terminal = { enabled = true, win = { keys = { term_normal = false } } },
     -- Optional dashboards, animations, GitHub integration, notifications, etc. stay disabled.
   })
